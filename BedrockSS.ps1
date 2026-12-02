@@ -20,7 +20,7 @@ param(
 Set-StrictMode -Version 1.0
 $ErrorActionPreference = 'Stop'
 
-$script:Version   = '2.4.0'
+$script:Version   = '2.4.1'
 $script:DbVersion = '2026.11.10'
 $script:Publisher = 'Malasca'
 $script:SelfPath  = ''
@@ -62,6 +62,13 @@ $script:NativeOk     = $false
 $script:UseAnsi      = $false
 $script:W            = 100
 $script:G            = @{}
+$script:HistRecs     = @()
+$script:ProcSnap     = $null
+$script:ModSet       = $null
+$script:ExitCache    = $null
+$script:McSess       = $null
+$script:PfTimes      = @{}
+$script:PfNative     = $false
 
 $script:UserDirs    = @('\Downloads\', '\Temp\', '\Desktop\', '\AppData\', '\Documents\', '\Users\Public\', '\ProgramData\', '\OneDrive\')
 $script:GameDirs    = @('\WindowsApps\Microsoft.Minecraft', '\WindowsApps\Microsoft.GamingServices', '\XboxGames\Minecraft')
@@ -575,7 +582,7 @@ function Register-Inspected {
 #  * STAFF = holds an access key signed by the owner's private key (verified here with the public key).
 #  * Every owner-only action calls Assert-Permission itself. Hiding a menu entry is never the only check.
 # ---------------------------------------------------------------------------
-$script:OwnerPublicKeyB64 = 'RUNTMSAAAAD5QFd+zTkFzjABAIyabs86DOLw5zi1pRrBMYSsGDAz64gmxwWXRLbQpRGbObceovSY6MsTPJBs4fV4eAMEHLEB'
+$script:OwnerPublicKeyB64 = ''
 # Optional HTTPS locations (same host as this script) for the owner's signed revocation list and signed policy.
 $script:RevocationUrl = ''
 $script:PolicyUrl     = ''
@@ -1748,7 +1755,7 @@ function Write-Section {
 }
 
 function Write-Table {
-    param([object[]]$Rows, [object[]]$Cols)
+    param([object[]]$Rows, [object[]]$Cols, [string]$SubKey = '')
     $rowsArr = @($Rows)
     Write-Seg '  ' 'Gray' -NoNewline
     foreach ($c in $Cols) { Write-Seg ((Format-Cut $c.Title $c.Width).PadRight($c.Width) + '  ') 'DarkGray' -NoNewline }
@@ -1768,6 +1775,14 @@ function Write-Table {
             Write-Seg ($txt.PadRight($c.Width) + '  ') $color -NoNewline
         }
         Write-Host ''
+        if ($SubKey -and $r.PSObject.Properties[$SubKey]) {
+            $sub = [string]$r.($SubKey)
+            if ($sub) {
+                $subColor = 'Gray'
+                if ($r.PSObject.Properties['SubColor'] -and $r.SubColor) { $subColor = [string]$r.SubColor }
+                Write-Seg ('      ' + $script:G.Info + ' ' + (Format-Cut $sub ($script:W - 12))) $subColor
+            }
+        }
     }
 }
 
@@ -3933,6 +3948,7 @@ function Invoke-HistoryScan {
     if (-not $isAdmin) { Add-Coverage 'Execution history (ShimCache, BAM, Prefetch, Security log)' 'incomplete' 'needs administrator permission' }
     $recs = @(Get-HistoryRecords -Days $days -IncludeUser (-not $AdminOnly) -IncludeAdmin $isAdmin)
     $script:Mod.Total = $recs.Count + 1
+    Merge-HistRecs $recs
 
     if (Step-ScanModule 'Windows logging state') { Stop-ScanModule; return }
     # 1) Was the history switched off or wiped?
@@ -4027,6 +4043,573 @@ function Invoke-HistoryScan {
     Stop-ScanModule
 }
 
+# ---------------------------------------------------------------------------
+# Run time, close time and Minecraft launch timeline.
+# Read-only: it only reads what Windows already recorded (UserAssist, BAM, Prefetch, the process list and,
+# when auditing is on, the Security log). Anything Windows did not record is shown as "not recorded".
+# ---------------------------------------------------------------------------
+function Format-When {
+    param($T, [string]$Fmt = 'yyyy-MM-dd HH:mm:ss')
+    if ($null -eq $T) { return '-' }
+    try {
+        $d = [datetime]$T
+        if ($d.Year -lt 2000) { return '-' }
+        return $d.ToString($Fmt)
+    } catch { return '-' }
+}
+
+function Format-Span {
+    param([TimeSpan]$Span)
+    $s = [Math]::Abs($Span.TotalSeconds)
+    if ($s -lt 90) { return ([string][int]$s) + 's' }
+    if ($s -lt 5400) { return ([string][int][Math]::Round($s / 60)) + 'm' }
+    if ($s -lt 172800) { return ([string][int][Math]::Floor($s / 3600)) + 'h ' + ([string][int][Math]::Floor(($s % 3600) / 60)) + 'm' }
+    return ([string][int][Math]::Floor($s / 86400)) + 'd ' + ([string][int][Math]::Floor(($s % 86400) / 3600)) + 'h'
+}
+
+function ConvertTo-Stamp {
+    param($T)
+    if ($null -eq $T) { return '' }
+    try {
+        $d = [datetime]$T
+        if ($d.Year -lt 2000) { return '' }
+        return $d.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    } catch { return '' }
+}
+
+function ConvertFrom-Stamp {
+    param($V)
+    if ($null -eq $V) { return $null }
+    if ($V -is [datetime]) { return $V }
+    $s = [string]$V
+    if (-not $s) { return $null }
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParseExact($s, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d)) { return $d }
+    return $null
+}
+
+function Merge-HistRecs {
+    param($New)
+    $map = @{}
+    foreach ($h in @($script:HistRecs)) { $map[([string]$h.Raw).ToLower()] = $h }
+    foreach ($n in @($New)) {
+        if ($null -eq $n) { continue }
+        $k = ([string]$n.Raw).ToLower()
+        if (-not $k) { continue }
+        if ($map.ContainsKey($k)) {
+            $o = $map[$k]
+            if ($n.Time -gt $o.Time) { $o.Time = $n.Time }
+            foreach ($s in @($n.Sources)) { if (@($o.Sources) -notcontains $s) { $o.Sources = @($o.Sources) + $s } }
+            if (-not $o.Exists -and $n.Exists) { $o.Exists = $true; $o.Path = $n.Path }
+        } else { $map[$k] = $n }
+    }
+    $script:HistRecs = @($map.Values)
+}
+
+function Initialize-HistRecs {
+    if (@($script:HistRecs).Count -gt 0) { return }
+    try {
+        $days = 30
+        try { $days = [int]$script:Cfg.Settings.HistoryDays } catch { }
+        if ($days -lt 1) { $days = 30 }
+        Merge-HistRecs @(Get-HistoryRecords -Days $days -IncludeUser $true -IncludeAdmin (Test-IsAdmin))
+    } catch { Add-ScanError 'Run timeline' 'history' $_.Exception.Message }
+}
+
+function Get-ProcSnapshot {
+    if ($null -ne $script:ProcSnap) { return @($script:ProcSnap) }
+    $list = New-Object System.Collections.ArrayList
+    try {
+        foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction Stop)) {
+            $st = $null
+            try { if ($p.CreationDate) { $st = [datetime]$p.CreationDate } } catch { }
+            [void]$list.Add([pscustomobject]@{ Id = [int]$p.ProcessId; Name = [string]$p.Name; Path = [string]$p.ExecutablePath; Cmd = [string]$p.CommandLine; Start = $st })
+        }
+    } catch { Add-ScanError 'Run timeline' 'process list' $_.Exception.Message }
+    $script:ProcSnap = @($list)
+    return @($script:ProcSnap)
+}
+
+function Test-IsMcProc {
+    param($P)
+    if ($P.Name -ieq 'Minecraft.Windows.exe') { return $true }
+    if (($P.Name -ieq 'javaw.exe' -or $P.Name -ieq 'java.exe') -and ([string]$P.Cmd -match '(?i)net\.minecraft|minecraft|fabric|forge|cpw\.mods|lunar|badlion|--gameDir')) { return $true }
+    return $false
+}
+
+function Get-McModuleSet {
+    if ($null -ne $script:ModSet) { return $script:ModSet }
+    $set = @{}
+    foreach ($p in @(Get-ProcSnapshot)) {
+        if (-not (Test-IsMcProc $p)) { continue }
+        try {
+            foreach ($m in @((Get-Process -Id $p.Id -ErrorAction Stop).Modules)) {
+                try { $set[([string]$m.FileName).ToLower()] = $true } catch { }
+            }
+        } catch { }
+    }
+    $script:ModSet = $set
+    return $set
+}
+
+function Get-ExitEvents {
+    # Process-exit records (Security event 4689). Windows only writes these when "Audit process termination" is on.
+    if ($null -ne $script:ExitCache) { return $script:ExitCache }
+    $c = [pscustomobject]@{ Events = @(); Note = '' }
+    if (-not (Test-IsAdmin)) {
+        $c.Note = 'close times need administrator rights'
+        $script:ExitCache = $c
+        return $c
+    }
+    try {
+        $days = 30
+        try { $days = [int]$script:Cfg.Settings.HistoryDays } catch { }
+        if ($days -lt 1) { $days = 30 }
+        $evs = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4689; StartTime = (Get-Date).AddDays(-$days) } -MaxEvents 6000 -ErrorAction Stop)
+        $out = New-Object System.Collections.ArrayList
+        foreach ($e in $evs) {
+            try { [void]$out.Add([pscustomobject]@{ Time = $e.TimeCreated; Proc = [string]$e.Properties[6].Value }) } catch { }
+        }
+        $c.Events = @($out | Sort-Object Time)
+    } catch {
+        if ($_.Exception.Message -match '(?i)no events') { $c.Note = 'Windows is not auditing process exits, so close times are not recorded' }
+        else { $c.Note = 'close times could not be read from the Security log' }
+    }
+    $script:ExitCache = $c
+    return $c
+}
+
+function Find-ExitTime {
+    param([string]$Match, $After)
+    if (-not $Match -or $null -eq $After) { return $null }
+    $c = Get-ExitEvents
+    $full = $Match.Contains('\')
+    foreach ($e in @($c.Events)) {
+        if ($e.Time -lt $After) { continue }
+        $pn = [string]$e.Proc
+        if ($full) {
+            if ($pn.Equals($Match, [StringComparison]::OrdinalIgnoreCase)) { return $e.Time }
+        } else {
+            $lf = ''
+            try { $lf = [IO.Path]::GetFileName($pn) } catch { }
+            if ($lf -and $lf.Equals($Match, [StringComparison]::OrdinalIgnoreCase)) { return $e.Time }
+        }
+    }
+    return $null
+}
+
+function Initialize-PrefetchNative {
+    if ($script:PfNative) { return $true }
+    try {
+        if (-not ('BssPf' -as [type])) {
+            $pfSrc = @'
+using System;
+using System.Runtime.InteropServices;
+public static class BssPf {
+    [DllImport("ntdll.dll")] static extern uint RtlGetCompressionWorkSpaceSize(ushort format, out uint workSpace, out uint fragWorkSpace);
+    [DllImport("ntdll.dll")] static extern uint RtlDecompressBufferEx(ushort format, byte[] outBuf, uint outSize, byte[] inBuf, uint inSize, out uint finalSize, byte[] workSpace);
+    public static byte[] Unpack(byte[] data) {
+        if (data.Length < 8 || data[0] != 0x4D || data[1] != 0x41 || data[2] != 0x4D) return data;
+        uint outSize = BitConverter.ToUInt32(data, 4);
+        if (outSize < 256 || outSize > 20000000) return null;
+        byte[] comp = new byte[data.Length - 8];
+        Buffer.BlockCopy(data, 8, comp, 0, comp.Length);
+        uint ws, frag;
+        if (RtlGetCompressionWorkSpaceSize(4, out ws, out frag) != 0) return null;
+        byte[] work = new byte[frag];
+        byte[] outBuf = new byte[outSize];
+        uint fin;
+        if (RtlDecompressBufferEx(4, outBuf, outSize, comp, (uint)comp.Length, out fin, work) != 0) return null;
+        return outBuf;
+    }
+}
+'@
+            Add-Type -TypeDefinition $pfSrc -Language CSharp -ErrorAction Stop
+        }
+        $script:PfNative = $true
+    } catch { $script:PfNative = $false }
+    return $script:PfNative
+}
+
+function Read-PrefetchRuns {
+    # Reads the (up to 8) last-run times stored inside one Prefetch file. Anything that does not look right is discarded.
+    param($File)
+    try {
+        if (-not (Initialize-PrefetchNative)) { return @() }
+        $raw = [IO.File]::ReadAllBytes($File.FullName)
+        $d = [BssPf]::Unpack($raw)
+        if ($null -eq $d -or $d.Length -lt 200) { return @() }
+        if ([System.Text.Encoding]::ASCII.GetString($d, 4, 4) -ne 'SCCA') { return @() }
+        $ver = [int][BitConverter]::ToUInt32($d, 0)
+        $n = 0
+        if ($ver -eq 23) { $n = 1 } elseif ($ver -eq 26 -or $ver -eq 30 -or $ver -eq 31) { $n = 8 } else { return @() }
+        $now = Get-Date
+        $times = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $n; $i++) {
+            $off = 128 + (8 * $i)
+            if (($off + 8) -gt $d.Length) { break }
+            try {
+                $ft = [BitConverter]::ToInt64($d, $off)
+                if ($ft -le 0) { continue }
+                $t = [DateTime]::FromFileTimeUtc($ft).ToLocalTime()
+                if ($t.Year -lt 2012 -or $t -gt $now.AddDays(2)) { continue }
+                [void]$times.Add($t)
+            } catch { }
+        }
+        if ($times.Count -eq 0) { return @() }
+        $newest = @($times | Sort-Object -Descending)[0]
+        if ([Math]::Abs(($newest - $File.LastWriteTime).TotalDays) -gt 1.5) { return @() }
+        return @($times)
+    } catch { return @() }
+}
+
+function Get-PrefetchTimes {
+    param([string]$Pattern)
+    if ($script:PfTimes.ContainsKey($Pattern)) { return @($script:PfTimes[$Pattern]) }
+    $out = New-Object System.Collections.ArrayList
+    if (-not (Test-IsAdmin)) { return @() }
+    try {
+        foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $env:SystemRoot 'Prefetch') -Filter $Pattern -ErrorAction Stop)) {
+            foreach ($t in @(Read-PrefetchRuns $f)) { [void]$out.Add($t) }
+        }
+    } catch { }
+    $res = @($out | Sort-Object -Descending)
+    $script:PfTimes[$Pattern] = $res
+    return $res
+}
+
+function Get-McSessions {
+    if ($null -ne $script:McSess) { return @($script:McSess) }
+    Initialize-HistRecs
+    $out = New-Object System.Collections.ArrayList
+    $procs = @(Get-ProcSnapshot)
+    $defs = @(
+        @{ Edition = 'Bedrock'; Label = 'Bedrock Edition (Minecraft.Windows.exe)'; Leaf = 'Minecraft.Windows.exe'; Pf = 'MINECRAFT.WINDOWS.EXE-*.pf'; Hist = @('minecraft.windows.exe', 'microsoft.minecraftuwp_8wekyb3d8bbwe!app') },
+        @{ Edition = 'Java'; Label = 'Java Edition (javaw.exe)'; Leaf = 'javaw.exe'; Pf = 'JAVAW.EXE-*.pf'; Hist = @('javaw.exe', 'minecraftlauncher.exe', 'minecraft.exe') }
+    )
+    foreach ($d in $defs) {
+        try {
+            $live = @()
+            foreach ($p in $procs) {
+                if ($d.Edition -eq 'Bedrock') { if ($p.Name -ieq 'Minecraft.Windows.exe') { $live += $p } }
+                elseif (($p.Name -ieq 'javaw.exe' -or $p.Name -ieq 'java.exe') -and (Test-IsMcProc $p)) { $live += $p }
+            }
+            $cands = New-Object System.Collections.ArrayList
+            $cur = $null; $curPid = 0
+            $withStart = @($live | Where-Object { $_.Start } | Sort-Object Start -Descending)
+            if ($withStart.Count -gt 0) {
+                $cur = $withStart[0].Start
+                $curPid = [int]$withStart[0].Id
+                [void]$cands.Add([pscustomobject]@{ Time = $cur; Src = 'process start'; Rank = 0 })
+            } elseif ($live.Count -gt 0) { $curPid = [int]$live[0].Id }
+            $pfTimes = @(Get-PrefetchTimes $d.Pf)
+            foreach ($t in $pfTimes) { [void]$cands.Add([pscustomobject]@{ Time = [datetime]$t; Src = 'Prefetch'; Rank = 1 }) }
+            if ($pfTimes.Count -eq 0) {
+                $ht = $null; $hs = ''
+                foreach ($h in @($script:HistRecs)) {
+                    $raw = ([string]$h.Raw).ToLower()
+                    $lf = ''
+                    try { $lf = [IO.Path]::GetFileName($raw) } catch { }
+                    if (-not ($d.Hist -contains $raw -or ($lf -and $d.Hist -contains $lf))) { continue }
+                    if ($h.Time -gt [datetime]::MinValue -and ($null -eq $ht -or $h.Time -gt $ht)) { $ht = $h.Time; $hs = (@($h.Sources) -join '/') }
+                }
+                if ($null -ne $ht) { [void]$cands.Add([pscustomobject]@{ Time = $ht; Src = $hs; Rank = 2 }) }
+            }
+            $kept = New-Object System.Collections.ArrayList
+            foreach ($c in @($cands | Sort-Object Rank, @{ Expression = { $_.Time }; Descending = $true })) {
+                $dup = $false
+                foreach ($k in $kept) { if ([Math]::Abs(($k.Time - $c.Time).TotalSeconds) -lt 180) { $dup = $true; break } }
+                if (-not $dup) { [void]$kept.Add($c) }
+            }
+            $sorted = @($kept | Sort-Object Time -Descending)
+            $last = $null; $before = $null
+            if ($null -ne $cur) {
+                $older = @($sorted | Where-Object { $_.Time -lt $cur.AddSeconds(-180) })
+                if ($older.Count -gt 0) { $last = $older[0] }
+                if ($older.Count -gt 1) { $before = $older[1] }
+            } else {
+                if ($sorted.Count -gt 0) { $last = $sorted[0] }
+                if ($sorted.Count -gt 1) { $before = $sorted[1] }
+            }
+            $lastClosed = $null
+            $why = ''
+            if ($null -ne $last) {
+                $lastClosed = Find-ExitTime $d.Leaf $last.Time.AddSeconds(-60)
+                if ($null -eq $lastClosed) {
+                    $ec = Get-ExitEvents
+                    if ($ec.Note) { $why = [string]$ec.Note } elseif (@($ec.Events).Count -eq 0) { $why = 'Windows is not auditing process exits, so close times are not recorded' } else { $why = 'no exit record found for that launch' }
+                }
+            }
+            $note = ''
+            if ($pfTimes.Count -eq 0 -and -not (Test-IsAdmin)) { $note = 'Earlier launches come from Prefetch, which needs administrator rights (run the Windows Traces check).' }
+            elseif ($pfTimes.Count -eq 0) { $note = 'Prefetch has no readable entry for this program, so earlier launches are not available.' }
+            [void]$out.Add([pscustomobject]@{
+                Edition = $d.Edition; Label = $d.Label; Running = ($live.Count -gt 0); Current = $cur; ProcId = $curPid
+                Last = $(if ($null -ne $last) { $last.Time } else { $null }); LastSrc = $(if ($null -ne $last) { $last.Src } else { '' })
+                LastClosed = $lastClosed; Before = $(if ($null -ne $before) { $before.Time } else { $null }); BeforeSrc = $(if ($null -ne $before) { $before.Src } else { '' })
+                Why = $why; Note = $note
+            })
+        } catch { Add-ScanError 'Run timeline' $d.Edition $_.Exception.Message }
+    }
+    $script:McSess = @($out)
+    return @($script:McSess)
+}
+
+function Get-McReference {
+    # The Minecraft launch that findings are compared against: the current one if Minecraft is running, else the last one.
+    $best = $null
+    foreach ($s in @(Get-McSessions)) {
+        if ($s.Running -and $s.Current) {
+            if ($null -eq $best -or $s.Current -gt $best.Time) { $best = [pscustomobject]@{ Time = $s.Current; Label = 'current MC launch' } }
+        }
+    }
+    if ($null -ne $best) { return $best }
+    foreach ($s in @(Get-McSessions)) {
+        if ($s.Last) {
+            if ($null -eq $best -or $s.Last -gt $best.Time) { $best = [pscustomobject]@{ Time = $s.Last; Label = 'last MC launch' } }
+        }
+    }
+    return $best
+}
+
+function Get-FindingRunInfo {
+    param($F)
+    $r = [pscustomobject]@{
+        LastRun = $null; Sources = ''; State = 'Unknown'; Started = $null; ClosedAt = $null; ProcId = 0; Why = ''; Rel = ''
+        LastRunText = '-'; StateText = '-'; ClosedText = '-'; Summary = ''; Color = 'Gray'
+    }
+    try {
+        $path = [string]$F.Path
+        $leaf = ''
+        if ($path) { try { $leaf = [IO.Path]::GetFileName($path) } catch { } }
+        if (-not $leaf) { $leaf = [string]$F.Name }
+        $ext = ''
+        try { $ext = [IO.Path]::GetExtension($leaf).ToLower() } catch { }
+        Initialize-HistRecs
+
+        # 1) when Windows last recorded a run of this file
+        $best = $null; $srcs = @()
+        foreach ($h in @($script:HistRecs)) {
+            $hp = [string]$h.Path; $hr = [string]$h.Raw
+            $same = $false
+            if ($path) {
+                if ($hp -and $hp.Equals($path, [StringComparison]::OrdinalIgnoreCase)) { $same = $true }
+                elseif ($hr -and $hr.Equals($path, [StringComparison]::OrdinalIgnoreCase)) { $same = $true }
+            } elseif ($leaf) {
+                $hl = ''
+                try { $hl = [IO.Path]::GetFileName($hr) } catch { }
+                if ($hl -and $hl.Equals($leaf, [StringComparison]::OrdinalIgnoreCase)) { $same = $true }
+            }
+            if (-not $same) { continue }
+            if ($h.Time -gt [datetime]::MinValue -and ($null -eq $best -or $h.Time -gt $best)) { $best = $h.Time; $srcs = @($h.Sources) }
+        }
+        if ($null -eq $best) {
+            foreach ($o in @($F.Observed)) {
+                if ([string]$o -match '^Last recorded:\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})') {
+                    $dd = ConvertFrom-Stamp $Matches[1]
+                    if ($null -ne $dd) { $best = $dd; $srcs = @('Windows history') }
+                    break
+                }
+            }
+        }
+
+        # 2) is it running right now
+        if ($ext -eq '.dll') {
+            $mcLive = @(Get-ProcSnapshot | Where-Object { Test-IsMcProc $_ })
+            if ($mcLive.Count -eq 0) { $r.State = 'McClosed' }
+            else {
+                $set = Get-McModuleSet
+                if ($path -and $set.ContainsKey($path.ToLower())) { $r.State = 'Loaded' } else { $r.State = 'NotLoaded' }
+            }
+        } else {
+            $live = @()
+            $byPath = $false
+            foreach ($p in @(Get-ProcSnapshot)) {
+                if ($path -and $p.Path -and $p.Path.Equals($path, [StringComparison]::OrdinalIgnoreCase)) { $live += $p; $byPath = $true }
+            }
+            if ($live.Count -eq 0 -and $leaf -and (-not $path -or -not (Test-Path -LiteralPath $path))) {
+                foreach ($p in @(Get-ProcSnapshot)) { if ($p.Name.Equals($leaf, [StringComparison]::OrdinalIgnoreCase)) { $live += $p } }
+            }
+            if ($live.Count -gt 0) {
+                $r.State = 'Running'
+                $first = @($live | Where-Object { $_.Start } | Sort-Object Start)
+                if ($first.Count -gt 0) { $r.Started = $first[0].Start }
+                $r.ProcId = [int]$live[0].Id
+                if (-not $byPath) { $r.Why = 'same file name, path not confirmed' }
+            } elseif ($null -ne $best) { $r.State = 'Closed' }
+        }
+
+        $r.Sources = (@($srcs) -join '/')
+        if ($r.State -eq 'Running' -and $null -ne $r.Started) { $r.LastRun = $r.Started } else { $r.LastRun = $best }
+
+        # 3) when it was closed
+        if ($r.State -eq 'Closed') {
+            $m = $path; if (-not $m) { $m = $leaf }
+            $r.ClosedAt = Find-ExitTime $m ($best.AddSeconds(-60))
+            if ($null -eq $r.ClosedAt) {
+                $ec = Get-ExitEvents
+                if ($ec.Note) { $r.Why = [string]$ec.Note }
+                elseif (@($ec.Events).Count -eq 0) { $r.Why = 'Windows is not auditing process exits, so close times are not recorded' }
+                else { $r.Why = 'no exit record found for this run' }
+            }
+        }
+
+        # 4) compare with the Minecraft launch
+        $ref = Get-McReference
+        $when = $r.LastRun
+        if ($null -ne $ref -and $null -ne $when) {
+            $delta = $when - $ref.Time
+            if ([Math]::Abs($delta.TotalSeconds) -lt 60) { $r.Rel = 'about the same time as the ' + $ref.Label }
+            elseif ($delta.TotalSeconds -lt 0) { $r.Rel = (Format-Span $delta) + ' before the ' + $ref.Label }
+            else { $r.Rel = (Format-Span $delta) + ' after the ' + $ref.Label }
+        }
+
+        # 5) text for the screen and the report
+        if ($null -ne $r.LastRun) {
+            $r.LastRunText = (Format-When $r.LastRun)
+            if ($r.State -ne 'Running' -and $r.Sources) { $r.LastRunText += ' (' + $r.Sources + ')' }
+            elseif ($r.State -eq 'Running') { $r.LastRunText += ' (process start)' }
+        }
+        $ran = ''
+        if ($null -ne $r.ClosedAt -and $null -ne $r.LastRun) { $ran = ' (ran about ' + (Format-Span ($r.ClosedAt - $r.LastRun)) + ')' }
+        $parts = New-Object System.Collections.ArrayList
+        switch ($r.State) {
+            'Running' {
+                $r.StateText = 'Running now (PID ' + $r.ProcId + ')'
+                if ($r.Why) { $r.StateText += ' - ' + $r.Why }
+                $r.ClosedText = 'still running'
+                $st = 'time unknown'; if ($null -ne $r.Started) { $st = (Format-When $r.Started) }
+                [void]$parts.Add('RUNNING now, started ' + $st + ' (PID ' + $r.ProcId + ')')
+                $r.Color = 'Cyan'
+            }
+            'Closed' {
+                $r.StateText = 'Closed (not running now)'
+                [void]$parts.Add('Ran ' + $r.LastRunText)
+                if ($null -ne $r.ClosedAt) {
+                    $r.ClosedText = (Format-When $r.ClosedAt) + $ran
+                    [void]$parts.Add('Closed ' + (Format-When $r.ClosedAt) + $ran)
+                } else {
+                    $r.ClosedText = 'not recorded - ' + $r.Why
+                    [void]$parts.Add('Closed: time not recorded (' + $r.Why + ')')
+                }
+            }
+            'Loaded'    { $r.StateText = 'Loaded in the running Minecraft right now'; [void]$parts.Add('DLL is loaded in the running Minecraft'); $r.Color = 'Cyan' }
+            'NotLoaded' { $r.StateText = 'Not loaded in the running Minecraft'; [void]$parts.Add('DLL is not loaded in the running Minecraft') }
+            'McClosed'  { $r.StateText = 'Minecraft is not running, so nothing is loaded'; [void]$parts.Add('Minecraft is not running (a DLL is only loaded while it runs)') }
+            default {
+                $r.StateText = 'Not running; no run recorded'
+                [void]$parts.Add('No run time recorded by Windows; not running now')
+            }
+        }
+        if ($r.Rel) { [void]$parts.Add($r.Rel) }
+        $r.Summary = ($parts -join '  |  ')
+    } catch {
+        $r.Summary = 'Run timing could not be read: ' + $_.Exception.Message
+    }
+    return $r
+}
+
+function Write-McSessionPanel {
+    $sess = @()
+    try { $sess = @(Get-McSessions) } catch { Add-ScanError 'Run timeline' 'sessions' $_.Exception.Message }
+    Write-Section 'Minecraft launch timeline'
+    $shown = 0
+    $notes = New-Object System.Collections.ArrayList
+    foreach ($s in $sess) {
+        if (-not $s.Running -and -not $s.Last) { continue }
+        $shown++
+        Write-Seg ('  ' + $s.Label) 'White'
+        $cur = 'not running'
+        if ($s.Running) {
+            $cur = (Format-When $s.Current)
+            if ($s.Current) { $cur += '   running for ' + (Format-Span ((Get-Date) - $s.Current)) }
+            $cur += '   (PID ' + $s.ProcId + ')'
+        }
+        Write-Seg ('    ' + 'Current launch'.PadRight(20)) 'DarkGray' -NoNewline
+        $curCol = 'Gray'; if ($s.Running) { $curCol = 'Cyan' }
+        Write-Seg $cur $curCol
+        if ($s.Last) {
+            Write-Seg ('    ' + 'Last launch'.PadRight(20)) 'DarkGray' -NoNewline
+            Write-Seg ((Format-When $s.Last) + '   (' + $s.LastSrc + ')') 'White'
+            Write-Seg ('    ' + 'Last session closed'.PadRight(20)) 'DarkGray' -NoNewline
+            if ($s.LastClosed) { Write-Seg (Format-When $s.LastClosed) 'White' }
+            else { Write-Seg ('not recorded (' + $s.Why + ')') 'DarkGray' }
+        } elseif ($s.Running) {
+            Write-Seg ('    ' + 'Last launch'.PadRight(20)) 'DarkGray' -NoNewline
+            Write-Seg 'not available' 'DarkGray'
+        }
+        if ($s.Before) {
+            Write-Seg ('    ' + 'Launch before that'.PadRight(20)) 'DarkGray' -NoNewline
+            Write-Seg ((Format-When $s.Before) + '   (' + $s.BeforeSrc + ')') 'Gray'
+        }
+        if ($s.Note -and $notes -notcontains $s.Note) { [void]$notes.Add($s.Note) }
+    }
+    if ($shown -eq 0) { Write-Seg '  No Minecraft launch was found in the running processes or in Windows history.' 'DarkGray' }
+    foreach ($n in $notes) { Write-Seg ('  ' + $script:G.Info + ' ' + (Format-Cut $n ($script:W - 6))) 'DarkGray' }
+}
+
+function Get-McTimelineForReport {
+    $o = New-Object System.Collections.ArrayList
+    try {
+        foreach ($s in @(Get-McSessions)) {
+            if (-not $s.Running -and -not $s.Last) { continue }
+            [void]$o.Add([pscustomobject]@{
+                Edition = [string]$s.Label; Running = [bool]$s.Running; CurrentLaunch = (ConvertTo-Stamp $s.Current); ProcessId = $s.ProcId
+                LastLaunch = (ConvertTo-Stamp $s.Last); LastLaunchSource = [string]$s.LastSrc; LastSessionClosed = (ConvertTo-Stamp $s.LastClosed)
+                LaunchBefore = (ConvertTo-Stamp $s.Before); LaunchBeforeSource = [string]$s.BeforeSrc; Note = ([string]$s.Why + ' ' + [string]$s.Note).Trim()
+            })
+        }
+    } catch { }
+    return @($o)
+}
+
+function New-TimelineExport {
+    # Used by the short administrator window: hands the admin-only timing data back to the main window.
+    $hist = @($script:HistRecs | Where-Object { $_.Time -gt [datetime]::MinValue } | ForEach-Object {
+        [pscustomobject]@{ Raw = [string]$_.Raw; Path = [string]$_.Path; Exists = [bool]$_.Exists; Time = (ConvertTo-Stamp $_.Time); Sources = @($_.Sources | ForEach-Object { [string]$_ }) }
+    })
+    $pfB = @(Get-PrefetchTimes 'MINECRAFT.WINDOWS.EXE-*.pf' | ForEach-Object { ConvertTo-Stamp $_ })
+    $pfJ = @(Get-PrefetchTimes 'JAVAW.EXE-*.pf' | ForEach-Object { ConvertTo-Stamp $_ })
+    $ec = Get-ExitEvents
+    $ex = @($ec.Events | Where-Object { ([string]$_.Proc) -notmatch '(?i)^[a-z]:\\windows\\' } | Select-Object -First 3000 | ForEach-Object {
+        [pscustomobject]@{ Time = (ConvertTo-Stamp $_.Time); Proc = [string]$_.Proc }
+    })
+    return [pscustomobject]@{ Hist = $hist; PfBedrock = $pfB; PfJava = $pfJ; Exits = $ex; ExitNote = [string]$ec.Note }
+}
+
+function Import-TimelineData {
+    param($Tl)
+    if (-not $Tl) { return }
+    try {
+        $new = New-Object System.Collections.ArrayList
+        foreach ($h in @($Tl.Hist)) {
+            if ($null -eq $h) { continue }
+            $t = ConvertFrom-Stamp $h.Time
+            if ($null -eq $t) { continue }
+            [void]$new.Add([pscustomobject]@{ Raw = [string]$h.Raw; Path = [string]$h.Path; Exists = [bool]$h.Exists; Known = $true; Sources = @($h.Sources | ForEach-Object { [string]$_ }); Time = $t })
+        }
+        Merge-HistRecs @($new)
+        foreach ($pair in @(@('MINECRAFT.WINDOWS.EXE-*.pf', $Tl.PfBedrock), @('JAVAW.EXE-*.pf', $Tl.PfJava))) {
+            $list = New-Object System.Collections.ArrayList
+            foreach ($s in @($pair[1])) {
+                $d = ConvertFrom-Stamp $s
+                if ($null -ne $d) { [void]$list.Add($d) }
+            }
+            if ($list.Count -gt 0) { $script:PfTimes[[string]$pair[0]] = @($list | Sort-Object -Descending) }
+        }
+        $evs = New-Object System.Collections.ArrayList
+        foreach ($e in @($Tl.Exits)) {
+            if ($null -eq $e) { continue }
+            $d = ConvertFrom-Stamp $e.Time
+            if ($null -ne $d) { [void]$evs.Add([pscustomobject]@{ Time = $d; Proc = [string]$e.Proc }) }
+        }
+        if ($evs.Count -gt 0 -or $Tl.ExitNote) {
+            $script:ExitCache = [pscustomobject]@{ Events = @($evs | Sort-Object Time); Note = [string]$Tl.ExitNote }
+        }
+        $script:McSess = $null
+    } catch { Add-ScanError 'Run timeline' 'import' $_.Exception.Message }
+}
+
 function Get-Counts {
     $h = @($script:Findings | Where-Object { $_.Class -eq 'HIGH' }).Count
     $s = @($script:Findings | Where-Object { $_.Class -eq 'SUSPICIOUS' }).Count
@@ -4036,6 +4619,7 @@ function Get-Counts {
 
 function Show-FindingDetail {
     param($F)
+    $ri = Get-FindingRunInfo $F
     while ($true) {
         Show-Header ('Finding #' + $F.Id)
         $col = Get-ClassColor $F.Class
@@ -4045,6 +4629,7 @@ function Show-FindingDetail {
         $facts = @(
             @('Detection', $F.Detection), @('Name', $F.Name), @('Path', $F.Path), @('SHA-256', $F.Sha256),
             @('Signature', ($F.Signature + $(if ($F.Signer) { ' - ' + $F.Signer }))), @('Detected', $F.Detected),
+            @('Last run', $ri.LastRunText), @('State', $ri.StateText), @('Closed', $ri.ClosedText), @('MC timing', $ri.Rel),
             @('Found by', ($F.Modules -join ', ')), @('Reviewed', $rv)
         )
         foreach ($p in $facts) {
@@ -4099,6 +4684,7 @@ function Show-FindingDetail {
             }
             'C' {
                 $txt = "[{0}] {1}`r`nName: {2}`r`nPath: {3}`r`nSHA-256: {4}`r`nSignature: {5}`r`nIndicators: {6}`r`n{7}" -f (Get-ClassLabel $F.Class), $F.Detection, $F.Name, $F.Path, $F.Sha256, $F.Signature, (($F.Indicators | ForEach-Object { $_.Text }) -join ' | '), $F.Explanation
+                $txt = $txt + "`r`nRun info: " + $ri.Summary
                 try { Set-Clipboard -Value $txt; Write-Status ok 'Copied.' } catch { Write-Status warn 'Clipboard is not available in this session.' }
                 Start-Sleep -Milliseconds 900
             }
@@ -4117,6 +4703,8 @@ function Show-ScanResults {
     $nHigh = @($bad | Where-Object { $_.Class -eq 'HIGH' }).Count
     $nSus = @($bad | Where-Object { $_.Class -eq 'SUSPICIOUS' }).Count
     $cancelled = @($runMods | Where-Object { $_.Status -eq 'Cancelled' }).Count -gt 0
+
+    $script:ProcSnap = $null; $script:ModSet = $null; $script:McSess = $null
 
     while ($true) {
         Show-Header ($Title + ' - Results')
@@ -4156,11 +4744,13 @@ function Show-ScanResults {
         }
 
         if ($bad.Count -gt 0) {
+            Write-McSessionPanel
             Write-Section 'Findings'
             $frows = @($bad | ForEach-Object {
                 $mark = [string]$_.Id; if ($_.Reviewed) { $mark += 'r' }
                 $loc = $_.Path; if (-not $loc) { $loc = $_.Key }
-                [pscustomobject]@{ Id = $mark; Class = (Get-ClassLabel $_.Class $true); Det = $_.Detection; Name = $_.Name; Sha = (Format-ShaShort $_.Sha256); Sig = $_.Signature; Loc = $loc }
+                $ri = Get-FindingRunInfo $_
+                [pscustomobject]@{ Id = $mark; Class = (Get-ClassLabel $_.Class $true); Det = $_.Detection; Name = $_.Name; Sha = (Format-ShaShort $_.Sha256); Sig = $_.Signature; Loc = $loc; Sub = $ri.Summary; SubColor = $ri.Color }
             })
             $fixed = 4 + 9 + 24 + 20 + 14 + 10
             $locW = $script:W - 4 - $fixed - (2 * 6)
@@ -4173,7 +4763,7 @@ function Show-ScanResults {
                 @{ Key = 'Sig'; Title = 'Signature'; Width = 10 }
             )
             if ($locW -ge 10) { $cols += @{ Key = 'Loc'; Title = 'Location'; Width = $locW; PathStyle = $true } }
-            Write-Table $frows $cols
+            Write-Table $frows $cols -SubKey 'Sub'
             Write-Host ''
             $pick = Read-Choice 'Enter a finding # for full details, or press Enter to go back'
             if (-not $pick) { return }
@@ -4209,13 +4799,16 @@ function Export-TaskResults {
             Observed = @($fi.Observed)
         }
     })
-    $o = [pscustomobject]@{ Findings = $fnd; Observations = @($script:Observations); Errors = @($script:Errors); Modules = @($script:ModResults); IsAdmin = (Test-IsAdmin) }
+    $tl = $null
+    try { $tl = New-TimelineExport } catch { }
+    $o = [pscustomobject]@{ Findings = $fnd; Observations = @($script:Observations); Errors = @($script:Errors); Modules = @($script:ModResults); IsAdmin = (Test-IsAdmin); Timeline = $tl }
     $o | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 
 function Import-TaskResults {
     param([string]$Path)
     $j = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($j.PSObject.Properties['Timeline']) { Import-TimelineData $j.Timeline }
     foreach ($f in @($j.Findings)) {
         $ind = New-Object System.Collections.ArrayList
         foreach ($i in @($f.Indicators)) { [void]$ind.Add((New-Indicator ([string]$i.Kind) ([string]$i.Text) -Weight ([int]$i.Weight))) }
@@ -5103,7 +5696,7 @@ function New-ReportObject {
             Path = $fi.Path; Sha256 = $fi.Sha256; Signature = $fi.Signature; Signer = $fi.Signer; Detected = $fi.Detected
             Modules = @($fi.Modules)
             Indicators = @($fi.Indicators | ForEach-Object { [pscustomobject]@{ Kind = $_.Kind; Text = $_.Text; Weight = $_.Weight } })
-            ObservedFacts = @($fi.Observed); AutomatedInterpretation = $fi.Explanation; RecommendedSteps = @($fi.Steps); Reviewed = $fi.Reviewed; Confirmation = $fi.Confirmation
+            RunInfo = (Get-FindingRunInfo $fi | ForEach-Object { [pscustomobject]@{ LastRun = (ConvertTo-Stamp $_.LastRun); State = $_.State; ClosedAt = (ConvertTo-Stamp $_.ClosedAt); WhyNoCloseTime = $_.Why; VsMinecraft = $_.Rel; Summary = $_.Summary } }); ObservedFacts = @($fi.Observed); AutomatedInterpretation = $fi.Explanation; RecommendedSteps = @($fi.Steps); Reviewed = $fi.Reviewed; Confirmation = $fi.Confirmation
         }
     })
     $scope = @(
@@ -5134,6 +5727,7 @@ function New-ReportObject {
         Summary = [pscustomobject]@{ HighConfidence = $c.High; Suspicious = $c.Suspicious; CleanObservations = $c.Clean
             FilesInspected = $script:SeenFiles.Count; ModulesInspected = $script:SeenModules.Count }
         Scope = $scope
+        MinecraftLaunchTimeline = @(Get-McTimelineForReport)
         Modules = @($script:ModResults)
         Findings = $fnd
         Observations = @($script:Observations)
@@ -5153,6 +5747,23 @@ function ConvertTo-ReportText {
     [void]$t.Add("Machine/User : $($R.Machine) / $($R.WindowsUser)   Administrator: $($R.RanAsAdministrator)")
     [void]$t.Add("Windows      : $($R.OperatingSystem)")
     [void]$t.Add("Minecraft    : running=$($R.MinecraftRunning)   package version=$($R.MinecraftPackageVersion)")
+    [void]$t.Add('')
+    [void]$t.Add('MINECRAFT LAUNCH TIMELINE (from running processes, Prefetch and Windows history; "not recorded" means Windows kept no record)')
+    $tlA = @()
+    if ($R.PSObject.Properties['MinecraftLaunchTimeline']) { $tlA = @($R.MinecraftLaunchTimeline) }
+    if ($tlA.Count -eq 0) { [void]$t.Add('  No Minecraft launch was found.') }
+    foreach ($s in $tlA) {
+        if ($null -eq $s) { continue }
+        [void]$t.Add("  $($s.Edition)")
+        $cl = 'not running'; if ($s.Running) { $cl = [string]$s.CurrentLaunch + '  (PID ' + [string]$s.ProcessId + ')' }
+        [void]$t.Add("    Current launch      : $cl")
+        $ll = 'not available'; if ($s.LastLaunch) { $ll = [string]$s.LastLaunch + '  (' + [string]$s.LastLaunchSource + ')' }
+        [void]$t.Add("    Last launch         : $ll")
+        $lc = 'not recorded'; if ($s.LastSessionClosed) { $lc = [string]$s.LastSessionClosed }
+        [void]$t.Add("    Last session closed : $lc")
+        if ($s.LaunchBefore) { [void]$t.Add("    Launch before that  : $($s.LaunchBefore)  ($($s.LaunchBeforeSource))") }
+        if ($s.Note) { [void]$t.Add("    Note                : $($s.Note)") }
+    }
     [void]$t.Add('')
     [void]$t.Add('SCOPE (what was inspected)')
     foreach ($s in $R.Scope) { [void]$t.Add("  - $s") }
@@ -5178,6 +5789,7 @@ function ConvertTo-ReportText {
         [void]$t.Add("    SHA-256   : $($f.Sha256)")
         [void]$t.Add("    Signature : $($f.Signature) $($f.Signer)")
         [void]$t.Add("    Detected  : $($f.Detected)   Found by: $(@($f.Modules) -join ', ')   Reviewed: $($f.Reviewed)")
+        if ($f.PSObject.Properties['RunInfo'] -and $f.RunInfo) { [void]$t.Add("    Run info  : $($f.RunInfo.Summary)") }
         foreach ($o in @($f.ObservedFacts)) { [void]$t.Add("    $o") }
         [void]$t.Add('  INDICATORS')
         foreach ($i in @($f.Indicators)) { [void]$t.Add("    - $($i.Kind) (weight $($i.Weight)): $($i.Text)") }
