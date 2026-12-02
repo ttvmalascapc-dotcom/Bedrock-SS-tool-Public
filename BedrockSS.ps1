@@ -1170,7 +1170,7 @@ function Invoke-OwnerSetup {
 
     $kp = New-Object System.Security.Cryptography.CngKeyCreationParameters
     $kp.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
-    $key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::ECDsaP256, $null, $kp)
+    $key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::ECDsaP256, [NullString]::Value, $kp)
     $priv = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
     $pub = [Convert]::ToBase64String($key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob))
     $key.Dispose()
