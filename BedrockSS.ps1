@@ -17,7 +17,7 @@ param(
 Set-StrictMode -Version 1.0
 $ErrorActionPreference = 'Stop'
 
-$script:Version   = '2.2.0'
+$script:Version   = '2.3.0'
 $script:DbVersion = '2026.11.10'
 $script:Publisher = 'Malasca'
 $script:SelfPath  = ''
@@ -149,6 +149,22 @@ $script:NewSteps = @{
     JavaAgentFromTemp = 'Find out what the agent is for: open the agent JAR and check who put it in that folder.'
 }
 foreach ($k in $script:NewSteps.Keys) { $script:KindSteps[$k] = $script:NewSteps[$k] }
+
+# v2.3 kinds: auto clickers, click pattern, run history
+$script:NewKinds = @{
+    AutoClickerTool = @('Identity', 'weak', 30, 'Known auto clicker program', 'Check where the program came from and ask what it was used for. Most servers forbid auto clickers; check your rules.')
+    ClickerBehavior = @('Capability', 'moderate', 40, 'Auto-clicker behavior', 'Open the program on screen. One that sends mouse input on a hotkey is an auto clicker or macro, even if its name is harmless.')
+    ClickPattern = @('Capability', 'moderate', 35, 'Unnatural click pattern', 'Repeat the click test once or twice and compare with what is visible on screen (CPS counter, running programs). Mouse-software macros can look the same.')
+    InGameClicks = @('Association', 'moderate', 10, 'Clicks made in the Minecraft window', 'The clicks were timed while a Minecraft window was in front.')
+    DeletedAfterRun = @('Anomaly', 'moderate', 25, 'Ran, then no longer on disk', 'Ask the player what the program was and why it is gone. Compare its last run time with when Minecraft was started and check the Recycle Bin.')
+}
+foreach ($k in $script:NewKinds.Keys) {
+    $nk = $script:NewKinds[$k]
+    $script:KindMap[$k] = @($nk[0], $nk[1])
+    $script:Weights[$k] = [int]$nk[2]
+    $script:KindTitle[$k] = [string]$nk[3]
+    $script:KindSteps[$k] = [string]$nk[4]
+}
 
 # ---------------------------------------------------------------------------
 # Native helpers (memory inspection + terminal VT mode). Read-only APIs only.
@@ -613,6 +629,7 @@ function New-DefaultConfig {
             ScanTraces = $true
             StringScope = 'Standard'
             JavaDirs   = ''
+            HistoryDays = 30
         }
         Tokens   = @($tokens)
         Strings  = @(New-DefaultStrings)
@@ -1149,6 +1166,10 @@ function Get-Verdict {
     if ($assoc.Count -eq 0) {
         if (@($ident | Where-Object { @('KnownHash', 'KnownName', 'ClientString') -contains $_.Kind }).Count -gt 0) {
             return [pscustomobject]@{ Verdict = 'REVIEW'; Reasons = @('matches a known cheat/injector identifier, but no Minecraft association was established') }
+        }
+        $lead = @($items | Where-Object { @('AutoClickerTool', 'ClickerBehavior', 'ClickPattern', 'DeletedAfterRun', 'TraceCleared') -contains $_.Kind })
+        if ($lead.Count -gt 0) {
+            return [pscustomobject]@{ Verdict = 'REVIEW'; Reasons = @($lead | ForEach-Object { if ($_.Text) { $_.Text } else { $_.Kind } }) }
         }
         if ($items.Count -gt 0 -or $scanner) { return [pscustomobject]@{ Verdict = 'UNRELATED'; Reasons = @('no Minecraft association was established') } }
         return [pscustomobject]@{ Verdict = 'UNKNOWN'; Reasons = @() }
@@ -2520,6 +2541,595 @@ function Invoke-InjectionScan {
 # ---------------------------------------------------------------------------
 # Results presentation
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Auto-clicker detection, click-pattern test and execution history (v2.3)
+# Read-only. Names and strings are leads; behavior is judged by staff.
+# ---------------------------------------------------------------------------
+$script:ClickerNames = @('autoclick', 'opautoclick', 'gsautoclick', 'murgee', 'xclicker', 'jitterclick', 'clickermann', 'rapidclick', 'fastclicker', 'tinytask', 'macrorecorder', 'mouserecorder', 'cpsbooster', 'dragclick', 'butterflyclick')
+$script:ClkApi = @('sendinput', 'mouse_event', 'getasynckeystate', 'getkeystate', 'registerhotkey', 'timebeginperiod', 'queryperformancecounter', 'ntdelayexecution', 'createwaitabletimer', 'setwaitabletimer', 'postmessagea', 'postmessagew', 'sendmessagea', 'sendmessagew')
+$script:ClkWords = @('autoclick', 'auto click', 'auto-click', 'click interval', 'clicks per second', 'max cps', 'min cps', 'cps limit', 'jitter click', 'butterfly', 'drag click', 'left click', 'right click', 'hold to click', 'toggle key', 'randomiz', 'blatant', 'click delay', 'clicker')
+$script:ClkMc = @('minecraft', 'javaw.exe', 'lunar client', 'badlion')
+
+$script:ClickSource = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+// Times ONLY when the left mouse button goes down and up. No keys, no screen, no other mouse data.
+public class ClickProbe {
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
+    public List<double> Down = new List<double>();
+    public List<double> Hold = new List<double>();
+    public int InMc = 0;
+    Stopwatch sw = Stopwatch.StartNew();
+    bool wasDown = false;
+    double downAt = 0;
+    static bool McFront() {
+        try {
+            StringBuilder sb = new StringBuilder(256);
+            if (GetWindowText(GetForegroundWindow(), sb, 256) > 0) return sb.ToString().ToLower().Contains("minecraft");
+        } catch { }
+        return false;
+    }
+    public void Record(int ms) {
+        timeBeginPeriod(1);
+        try {
+            double end = sw.Elapsed.TotalMilliseconds + ms;
+            while (sw.Elapsed.TotalMilliseconds < end) {
+                bool d = (GetAsyncKeyState(1) & 0x8000) != 0;
+                double t = sw.Elapsed.TotalMilliseconds;
+                if (d && !wasDown) { wasDown = true; downAt = t; Down.Add(t); if (McFront()) InMc++; }
+                else if (!d && wasDown) { wasDown = false; Hold.Add(t - downAt); }
+                Thread.Sleep(1);
+            }
+        } finally { timeEndPeriod(1); }
+    }
+}
+'@
+
+function Initialize-ClickProbe {
+    try {
+        if (-not ('ClickProbe' -as [type])) { Add-Type -TypeDefinition $script:ClickSource -Language CSharp -ErrorAction Stop }
+        return $true
+    } catch {
+        Write-Log 'ERROR' ('Click timer failed to compile: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Find-ClickerName {
+    param([string]$Text)
+    if (-not $Text) { return $null }
+    $n = ($Text.ToLower() -replace '[\s_\-\.]', '')
+    foreach ($c in $script:ClickerNames) {
+        if ($n.Contains($c)) { return $c }
+    }
+    return $null
+}
+
+function Get-ClickerEvidence {
+    # Static look at one executable. Looks for the mix an auto clicker needs: send mouse input + react to a key/hotkey + click wording.
+    param([byte[]]$B, [bool]$Signed = $false)
+    $res = [pscustomobject]@{ Evidence = (New-Object System.Collections.ArrayList); Lines = @() }
+    if (-not $script:NativeOk -or $B.Length -lt 64 -or $B[0] -ne 77 -or $B[1] -ne 90) { return $res }
+    $api = @(Get-DistinctMatches (Get-NamedEngine 'clkapi' $script:ClkApi) $script:ClkApi $B)
+    $words = @(Get-DistinctMatches (Get-NamedEngine 'clkwords' $script:ClkWords) $script:ClkWords $B)
+    $out = (($api -contains 'sendinput') -or ($api -contains 'mouse_event'))
+    $msg = (($api -contains 'postmessagea') -or ($api -contains 'postmessagew') -or ($api -contains 'sendmessagea') -or ($api -contains 'sendmessagew'))
+    $trig = (($api -contains 'getasynckeystate') -or ($api -contains 'getkeystate') -or ($api -contains 'registerhotkey'))
+    $tim = @($api | Where-Object { @('timebeginperiod', 'queryperformancecounter', 'ntdelayexecution', 'createwaitabletimer', 'setwaitabletimer') -contains $_ }).Count
+    $why = ''
+    $need = 1
+    if ($Signed) { $need = 2 }
+    if ($out -and $trig -and $words.Count -ge $need) {
+        $why = 'sends mouse input, reacts to a key/hotkey and contains click wording (' + (($words | Select-Object -First 4) -join ', ') + ')'
+    } elseif ($words.Count -ge 3 -and ($out -or $msg)) {
+        $why = 'several click-related terms (' + (($words | Select-Object -First 4) -join ', ') + ') and a way to send mouse input'
+    } elseif ($out -and $trig -and $tim -ge 2 -and -not $Signed) {
+        $why = 'unsigned program that sends mouse input, reacts to keys/hotkeys and uses precise timers'
+    }
+    if ($why) {
+        [void]$res.Evidence.Add((New-Indicator 'ClickerBehavior' $why -EKey 'clicker-api'))
+        $mc = @(Get-DistinctMatches (Get-NamedEngine 'clkmc' $script:ClkMc) $script:ClkMc $B)
+        if ($mc.Count -gt 0) { [void]$res.Evidence.Add((New-Indicator 'McProcessReference' ('file mentions ' + ($mc -join ', ')))) }
+        $res.Lines = @('Click-related APIs found: ' + ($api -join ', '))
+    }
+    return $res
+}
+
+function Get-ClickerScriptEvidence {
+    param([string]$Text, [string]$Ext)
+    $why = ''
+    if ($Ext -eq '.ahk') {
+        $click = ($Text -match '(?i)\b(Click|MouseClick|LButton)\b')
+        $loop = ($Text -match '(?i)\b(Loop|SetTimer|While)\b')
+        $hot = ($Text -match '(?m)^\s*[~*$!^+#<>]*[A-Za-z0-9_]+(\s+Up)?::')
+        if ($click -and $loop -and $hot) { $why = 'AutoHotkey script that clicks in a loop and starts on a hotkey' }
+    } elseif ($Ext -eq '.py') {
+        $lib = ($Text -match '(?i)pyautogui|pynput|mouse_event|win32api')
+        $clk = ($Text -match '(?i)\.click\(|mouseDown|mouse_event|LEFTDOWN')
+        $loop = ($Text -match '(?i)\bwhile\b|\bfor\b.*\brange\b')
+        $slp = ($Text -match '(?i)time\.sleep|random\.(uniform|random)')
+        if ($lib -and $clk -and $loop -and $slp) { $why = 'Python script that clicks in a loop with timing' }
+    }
+    $list = New-Object System.Collections.ArrayList
+    if ($why) {
+        [void]$list.Add((New-Indicator 'ClickerBehavior' $why -EKey 'clicker-script'))
+        if ($Text -match '(?i)minecraft|javaw') { [void]$list.Add((New-Indicator 'McProcessReference' 'script mentions Minecraft/javaw')) }
+    }
+    return @($list)
+}
+
+function Invoke-ClickerScan {
+    $name = 'Auto Clicker Scanner'
+    Start-ScanModule $name 0
+    $cands = New-Object System.Collections.ArrayList
+    $seen = @{}
+    $days = 7
+    try { $days = [int]$script:Cfg.Settings.RecentDays } catch { }
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $pp = ''
+        try { $pp = [string]$p.Path } catch { }
+        if (-not $pp -or $pp.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (Test-PathLike $pp @('\WindowsApps\')) { continue }
+        $named = ($null -ne (Find-ClickerName ([IO.Path]::GetFileName($pp))))
+        if (-not $named -and (Test-PathLike $pp @('\Program Files\', '\Program Files (x86)\'))) { continue }
+        $k = $pp.ToLower()
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        [void]$cands.Add([pscustomobject]@{ Path = $pp; Why = ('running right now (PID ' + $p.Id + ')'); Time = [datetime]::MinValue })
+    }
+    try {
+        foreach ($h in @(Get-HistoryRecords -Days 30 -IncludeUser $true -IncludeAdmin (Test-IsAdmin))) {
+            if (-not $h.Exists) { continue }
+            $x = [IO.Path]::GetExtension($h.Path).ToLower()
+            if (@('.exe', '.ahk', '.py') -notcontains $x) { continue }
+            if ($h.Path.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $named = ($null -ne (Find-ClickerName ([IO.Path]::GetFileName($h.Path))))
+            if (-not $named -and (Test-PathLike $h.Path @('\Program Files\', '\Program Files (x86)\', '\WindowsApps\'))) { continue }
+            $k = $h.Path.ToLower()
+            if ($seen.ContainsKey($k)) { continue }
+            $seen[$k] = $true
+            [void]$cands.Add([pscustomobject]@{ Path = $h.Path; Why = ('Windows history says it was run (' + ($h.Sources -join ', ') + ')'); Time = $h.Time })
+        }
+    } catch { Add-ScanError $name 'run history' $_.Exception.Message }
+    if ($script:Cfg.Settings.ScanFiles) {
+        $depth = [int]$script:Cfg.Settings.FileDepth
+        $cut = (Get-Date).AddDays(-$days)
+        $roots = @((Join-Path $env:USERPROFILE 'Downloads'), (Join-Path $env:USERPROFILE 'Desktop'), (Join-Path $env:USERPROFILE 'Documents'), $env:TEMP, 'C:\Users\Public')
+        foreach ($r in $roots) {
+            if (-not (Test-Path -LiteralPath $r)) { continue }
+            try {
+                foreach ($f in @(Get-ChildItem -LiteralPath $r -Recurse -Depth $depth -File -Force -ErrorAction SilentlyContinue | Where-Object { @('.exe', '.ahk', '.py') -contains $_.Extension.ToLower() -and ($_.LastWriteTime -ge $cut -or $_.CreationTime -ge $cut) })) {
+                    $k = $f.FullName.ToLower()
+                    if ($seen.ContainsKey($k) -or $cands.Count -ge 150) { continue }
+                    $seen[$k] = $true
+                    [void]$cands.Add([pscustomobject]@{ Path = $f.FullName; Why = ('recently created or changed file (' + $f.LastWriteTime.ToString('yyyy-MM-dd HH:mm') + ')'); Time = $f.LastWriteTime })
+                }
+            } catch { Add-ScanError $name $r $_.Exception.Message }
+        }
+    }
+    $script:Mod.Total = $cands.Count
+    foreach ($c in $cands) {
+        $leaf = [IO.Path]::GetFileName($c.Path)
+        if (Step-ScanModule $leaf) { break }
+        try {
+            if (-not (Test-Path -LiteralPath $c.Path -PathType Leaf)) { continue }
+            $ext = [IO.Path]::GetExtension($c.Path).ToLower()
+            $ind = New-Object System.Collections.ArrayList
+            $obs = New-Object System.Collections.ArrayList
+            $sigStatus = ''; $signer = ''; $sha = ''
+            $ck = Find-ClickerName $leaf
+            $len = (Get-Item -LiteralPath $c.Path -Force).Length
+            if ($ext -eq '.exe') {
+                $sg = Get-Sig $c.Path
+                $sigStatus = $sg.Status; $signer = $sg.Signer
+                $sha = Get-Sha $c.Path
+                $al = Test-Allowlist -Name $leaf -Path $c.Path -Sha $sha -Signer $signer -SigStatus $sigStatus
+                if ($al.State -eq 'allowed') { if ($script:Mod) { $script:Mod.Allowed++ }; continue }
+                if ($len -ge 64 -and $len -le 67108864 -and $script:NativeOk) {
+                    $bytes = [System.IO.File]::ReadAllBytes($c.Path)
+                    $ev = Get-ClickerEvidence -B $bytes -Signed ($sigStatus -eq 'Valid')
+                    foreach ($x in $ev.Evidence) { [void]$ind.Add($x) }
+                    foreach ($x in $ev.Lines) { [void]$obs.Add($x) }
+                }
+            } elseif ($len -gt 0 -and $len -le 1048576) {
+                $txt = Read-TextCapped $c.Path 1048576
+                foreach ($x in @(Get-ClickerScriptEvidence $txt $ext)) { [void]$ind.Add($x) }
+            }
+            if ($ck) { [void]$ind.Add((New-Indicator 'AutoClickerTool' ("file name matches the known auto clicker pattern '" + $ck + "'") -EKey ('clk:' + $ck))) }
+            if ($ind.Count -eq 0) { continue }
+            Register-Inspected $c.Path 'File'
+            [void]$obs.Add('Found because: ' + $c.Why)
+            if ($sigStatus) { [void]$obs.Add('Signature: ' + $sigStatus + $(if ($signer) { ' - ' + $signer })) }
+            foreach ($x in @(Get-FileFacts $c.Path)) { [void]$obs.Add($x) }
+            [void]$obs.Add('This is a heuristic. Programs from publishers you know can look similar; judge what the program actually does.')
+            if ($c.Time -gt [datetime]::MinValue) { Add-Event $c.Time $c.Path ('Possible auto clicker file or run: ' + $leaf) }
+            Add-Finding -Name $leaf -Path $c.Path -Sha $sha -Sig $sigStatus -Signer $signer -Indicators $ind -Observed @($obs) -Edition 'Bedrock'
+        } catch { Add-ScanError $name $leaf $_.Exception.Message }
+    }
+    Stop-ScanModule
+}
+
+function Get-MeanSd {
+    param($Values)
+    $v = @($Values)
+    if ($v.Count -eq 0) { return @(0.0, 0.0) }
+    $sum = 0.0
+    foreach ($x in $v) { $sum += [double]$x }
+    $mean = $sum / $v.Count
+    $ss = 0.0
+    foreach ($x in $v) { $ss += ([double]$x - $mean) * ([double]$x - $mean) }
+    return @($mean, [Math]::Sqrt($ss / $v.Count))
+}
+
+function Invoke-ClickTest {
+    $name = 'Click Pattern Test'
+    $secs = 15
+    if (-not (Initialize-ClickProbe)) {
+        Add-ScanError $name 'native helper' 'The click timer could not be built on this PC.'
+        Add-Coverage 'Click pattern test' 'skipped' 'the click timing helper could not be built on this PC'
+        return
+    }
+    Write-Host ''
+    Write-Seg '  Ask the player to go to Minecraft and click the way they normally do for 15 seconds' 'White'
+    Write-Seg '  (hit a mob, mine, or click in a menu). They should start right after you press Enter.' 'White'
+    Write-Seg '  Only the moments the LEFT mouse button goes down and up are timed. No keys, screen or other mouse data is read.' 'DarkGray'
+    $a = Read-Choice 'Press Enter to start (type N to skip)'
+    if ($a -match '^[Nn]') { Add-Coverage 'Click pattern test' 'skipped' 'skipped by choice'; return }
+    $probe = New-Object ClickProbe
+    Start-ScanModule $name $secs
+    for ($i = 1; $i -le $secs; $i++) {
+        if (Step-ScanModule ('recording second ' + $i + ' of ' + $secs + ' - keep clicking')) { break }
+        $probe.Record(1000)
+    }
+    Stop-ScanModule
+
+    $down = @($probe.Down.ToArray())
+    $hold = @($probe.Hold.ToArray())
+    $n = $down.Count
+    $iv = New-Object System.Collections.ArrayList
+    for ($i = 1; $i -lt $n; $i++) {
+        $d = $down[$i] - $down[$i - 1]
+        if ($d -gt 0 -and $d -lt 1000) { [void]$iv.Add($d) }
+    }
+    $rows = New-Object System.Collections.ArrayList
+    $flags = New-Object System.Collections.ArrayList
+    [void]$rows.Add([pscustomobject]@{ Metric = 'Clicks recorded'; Value = [string]$n; Reading = '' })
+    if ($iv.Count -lt 20) {
+        [void]$rows.Add([pscustomobject]@{ Metric = 'Result'; Value = 'not enough clicks'; Reading = 'At least 21 clicks are needed to judge. Run the test again.' })
+        Add-Coverage 'Click pattern test' 'incomplete' ('only ' + $n + ' clicks were recorded (at least 21 are needed)')
+        Add-Observation $name ('Only ' + $n + ' clicks were recorded, which is not enough to judge.')
+    } else {
+        $ms = Get-MeanSd $iv
+        $mean = $ms[0]; $sd = $ms[1]
+        $cv = $sd / $mean
+        $cps = 1000.0 / $mean
+        $buckets = @{}
+        foreach ($d in $iv) {
+            $bk = [int][Math]::Floor($d / 5)
+            if ($buckets.ContainsKey($bk)) { $buckets[$bk]++ } else { $buckets[$bk] = 1 }
+        }
+        $top = 0
+        foreach ($bk in $buckets.Keys) { if ($buckets[$bk] -gt $top) { $top = $buckets[$bk] } }
+        $share = $top / $iv.Count
+        $maxWin = 0; $j = 0
+        for ($i = 0; $i -lt $n; $i++) {
+            while (($down[$i] - $down[$j]) -ge 1000) { $j++ }
+            $c = $i - $j + 1
+            if ($c -gt $maxWin) { $maxWin = $c }
+        }
+        $inMc = [int]$probe.InMc
+        [void]$rows.Add([pscustomobject]@{ Metric = 'Average speed'; Value = ([Math]::Round($cps, 1).ToString() + ' CPS'); Reading = 'clicks per second over the whole test' })
+        [void]$rows.Add([pscustomobject]@{ Metric = 'Fastest second'; Value = ([string]$maxWin + ' clicks'); Reading = 'most clicks inside any one second' })
+        [void]$rows.Add([pscustomobject]@{ Metric = 'Timing variation'; Value = ([Math]::Round($cv * 100, 1).ToString() + '%'); Reading = 'how much the gap between clicks changes (low = very even)' })
+        [void]$rows.Add([pscustomobject]@{ Metric = 'Same-gap share'; Value = ([Math]::Round($share * 100, 0).ToString() + '%'); Reading = 'clicks whose gap falls in the most common 5 ms window' })
+        if ($hold.Count -ge 10) {
+            $hs = Get-MeanSd $hold
+            [void]$rows.Add([pscustomobject]@{ Metric = 'Button held'; Value = ([Math]::Round($hs[0], 0).ToString() + ' ms +/- ' + [Math]::Round($hs[1], 1).ToString()); Reading = 'how long the button stays down per click' })
+            if ($hs[0] -lt 20 -and $hs[1] -lt 2.5) { [void]$flags.Add('the button is released after almost exactly the same very short time on every click (about ' + [Math]::Round($hs[0], 0) + ' ms)') }
+        }
+        [void]$rows.Add([pscustomobject]@{ Metric = 'Clicks in Minecraft'; Value = ([string]$inMc + ' of ' + $n); Reading = 'clicks made while a Minecraft window was in front' })
+        if ($cv -lt 0.08) { [void]$flags.Add('the timing between clicks is unusually even (variation ' + [Math]::Round($cv * 100, 1) + '%)') }
+        if ($share -ge 0.5) { [void]$flags.Add('over half of the clicks are spaced within the same 5 ms window') }
+        if ($cps -ge 18 -or $maxWin -ge 25) { [void]$flags.Add('the speed is above what is normally sustained by hand (' + [Math]::Round($cps, 1) + ' CPS average, ' + $maxWin + ' in the fastest second)') }
+        Add-Observation $name ('Click test: ' + $n + ' clicks, ' + [Math]::Round($cps, 1) + ' CPS average, variation ' + [Math]::Round($cv * 100, 1) + '%, ' + $inMc + ' made in a Minecraft window.')
+        if ($flags.Count -gt 0) {
+            $ind = New-Object System.Collections.ArrayList
+            [void]$ind.Add((New-Indicator 'ClickPattern' ('click pattern looks automated: ' + ($flags -join '; ')) -EKey 'pattern'))
+            if ($n -gt 0 -and ($inMc / $n) -ge 0.6) { [void]$ind.Add((New-Indicator 'InGameClicks' ($inMc.ToString() + ' of ' + $n + ' clicks were made while a Minecraft window was in front'))) }
+            $obs = New-Object System.Collections.ArrayList
+            foreach ($r in $rows) { [void]$obs.Add($r.Metric + ': ' + $r.Value) }
+            [void]$obs.Add('A mouse-software macro or a clicker that randomizes its timing can look different from this. This test cannot prove cheating.')
+            Add-Finding -Name 'Click pattern test' -Key 'trace|click-test' -Indicators $ind -Observed @($obs) -Sig 'n/a' -Edition 'Bedrock'
+        }
+    }
+    Write-Section 'Click test results'
+    Write-Table @($rows) @(
+        @{ Key = 'Metric'; Title = 'Measurement'; Width = 22 },
+        @{ Key = 'Value'; Title = 'Value'; Width = 22 },
+        @{ Key = 'Reading'; Title = 'What it means'; Width = [Math]::Max(10, $script:W - 4 - 22 - 22 - 6) }
+    )
+    Write-Host ''
+    if ($flags.Count -gt 0) {
+        Write-Seg ('  ' + $script:G.Warn + ' The pattern looks automated:') 'Yellow'
+        foreach ($f in $flags) { Write-Seg ('    - ' + (Format-Cut $f ($script:W - 8))) 'Yellow' }
+        Write-Seg '  This is a lead, not proof. Repeat the test and compare with what you see on screen.' 'Gray'
+    } elseif ($iv.Count -ge 20) {
+        Write-Seg ('  ' + $script:G.Ok + ' The click pattern looks natural. A clean test does not rule out a randomizing clicker.') 'Green'
+    }
+    Wait-Enter 'Press Enter to continue'
+}
+
+# ---------------------------------------------------------------------------
+# Execution history: what Windows remembers about programs that ran, even if the file was deleted afterwards
+# ---------------------------------------------------------------------------
+function ConvertFrom-Rot13 {
+    param([string]$S)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $S.ToCharArray()) {
+        $v = [int]$ch
+        if ($v -ge 65 -and $v -le 90) { $v = ((($v - 65 + 13) % 26) + 65) }
+        elseif ($v -ge 97 -and $v -le 122) { $v = ((($v - 97 + 13) % 26) + 97) }
+        [void]$sb.Append([char]$v)
+    }
+    return $sb.ToString()
+}
+
+function Expand-KnownFolder {
+    param([string]$P)
+    if ($P -match '^\{([0-9A-Fa-f\-]{36})\}\\(.*)$') {
+        $id = $Matches[1].ToUpper()
+        $rest = $Matches[2]
+        $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+        if (-not $pf86) { $pf86 = $env:ProgramFiles }
+        $map = @{
+            '374DE290-123F-4565-9164-39C4925E467B' = (Join-Path $env:USERPROFILE 'Downloads')
+            'B4BFCC3A-DB2C-424C-B029-7FE99A87C641' = (Join-Path $env:USERPROFILE 'Desktop')
+            'FDD39AD0-238F-46AF-ADB4-6C85480369C7' = (Join-Path $env:USERPROFILE 'Documents')
+            'F1B32785-6FBA-4FCF-9D55-7B8E7F157091' = $env:LOCALAPPDATA
+            '3EB685DB-65F9-4CF6-A03A-E3EF65729F3D' = $env:APPDATA
+            '5E6C858F-0E22-4760-9AFE-EA3317B67173' = $env:USERPROFILE
+            '905E63B6-C1BF-494E-B29C-65B732D3D21A' = $env:ProgramFiles
+            '7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E' = $pf86
+            'F38BF404-1D43-42F2-9305-67DE0B28FC23' = $env:SystemRoot
+            '1AC14E77-02E7-4E5D-B744-2EB1AE5198B7' = (Join-Path $env:SystemRoot 'System32')
+        }
+        if ($map.ContainsKey($id) -and $map[$id]) { return (Join-Path $map[$id] $rest) }
+    }
+    return $P
+}
+
+function Resolve-HistPath {
+    param([string]$Raw)
+    $r = [pscustomobject]@{ Path = $Raw; Exists = $false; Known = $false }
+    if (-not $Raw) { return $r }
+    if ($Raw -match '^[A-Za-z]:\\') {
+        $r.Known = $true
+        try { $r.Exists = [bool](Test-Path -LiteralPath $Raw -PathType Leaf) } catch { }
+        return $r
+    }
+    if ($Raw -match '^\\Device\\HarddiskVolume\d+\\(.*)$') {
+        $rest = $Matches[1]
+        $guess = ''
+        foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+            if ($d.DriveType -ne 'Fixed' -and $d.DriveType -ne 'Removable') { continue }
+            $c = $d.Name + $rest
+            try {
+                if (Test-Path -LiteralPath $c -PathType Leaf) { $r.Path = $c; $r.Exists = $true; $r.Known = $true; return $r }
+                if (-not $guess) {
+                    $par = Split-Path -Parent $c
+                    if ($par -and (Test-Path -LiteralPath $par)) { $guess = $c }
+                }
+            } catch { }
+        }
+        if ($guess) { $r.Path = $guess; $r.Known = $true }
+    }
+    return $r
+}
+
+function Get-HistoryRecords {
+    param([int]$Days = 30, [bool]$IncludeUser = $true, [bool]$IncludeAdmin = $false)
+    $raw = New-Object System.Collections.ArrayList
+    $cut = (Get-Date).AddDays(-$Days)
+    if ($IncludeUser) {
+        try {
+            $root = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist')
+            if ($root) {
+                foreach ($gn in $root.GetSubKeyNames()) {
+                    $ck = $root.OpenSubKey($gn + '\Count')
+                    if (-not $ck) { continue }
+                    foreach ($vn in $ck.GetValueNames()) {
+                        if (-not $vn) { continue }
+                        $v = $ck.GetValue($vn)
+                        if (-not ($v -is [byte[]]) -or $v.Length -lt 68) { continue }
+                        $t = [datetime]::MinValue
+                        try { $ft = [BitConverter]::ToInt64($v, 60); if ($ft -gt 0) { $t = [DateTime]::FromFileTimeUtc($ft).ToLocalTime() } } catch { }
+                        if ($t -lt $cut) { continue }
+                        [void]$raw.Add([pscustomobject]@{ Source = 'UserAssist'; Raw = (Expand-KnownFolder (ConvertFrom-Rot13 $vn)); Time = $t })
+                    }
+                    $ck.Close()
+                }
+                $root.Close()
+            }
+        } catch { Add-ScanError 'Execution History' 'UserAssist' $_.Exception.Message }
+        try {
+            $mk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache')
+            if ($mk) {
+                foreach ($vn in $mk.GetValueNames()) {
+                    if ($vn -like '*.FriendlyAppName') { [void]$raw.Add([pscustomobject]@{ Source = 'MUICache'; Raw = $vn.Substring(0, $vn.Length - 16); Time = [datetime]::MinValue }) }
+                }
+                $mk.Close()
+            }
+        } catch { Add-ScanError 'Execution History' 'MUICache' $_.Exception.Message }
+    }
+    if ($IncludeAdmin) {
+        try { foreach ($e in @(Get-BamEntries)) { if ($e.Time -ge $cut) { [void]$raw.Add([pscustomobject]@{ Source = 'BAM'; Raw = [string]$e.Path; Time = $e.Time }) } } }
+        catch { Add-Coverage 'Execution history (BAM)' 'incomplete' ('BAM could not be read: ' + $_.Exception.Message) }
+        try {
+            foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $env:SystemRoot 'Prefetch') -Filter '*.pf' -ErrorAction Stop)) {
+                if ($f.LastWriteTime -lt $cut) { continue }
+                $pn = $f.Name
+                $ix = $pn.LastIndexOf('-')
+                if ($ix -gt 0) { $pn = $pn.Substring(0, $ix) }
+                [void]$raw.Add([pscustomobject]@{ Source = 'Prefetch'; Raw = $pn; Time = $f.LastWriteTime })
+            }
+        } catch { Add-Coverage 'Execution history (Prefetch)' 'incomplete' ('Prefetch could not be read: ' + $_.Exception.Message) }
+        try {
+            $sk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache')
+            if ($sk) {
+                $b = $sk.GetValue('AppCompatCache')
+                $sk.Close()
+                if ($b -is [byte[]] -and $b.Length -gt 64) {
+                    $o = -1
+                    $lim = [Math]::Min(256, $b.Length - 4)
+                    for ($i = 0; $i -lt $lim; $i++) {
+                        if ($b[$i] -eq 49 -and $b[$i + 1] -eq 48 -and $b[$i + 2] -eq 116 -and $b[$i + 3] -eq 115) { $o = $i; break }
+                    }
+                    $cnt = 0
+                    while ($o -ge 0 -and ($o + 14) -le $b.Length -and $cnt -lt 4000) {
+                        if (-not ($b[$o] -eq 49 -and $b[$o + 1] -eq 48 -and $b[$o + 2] -eq 116 -and $b[$o + 3] -eq 115)) { break }
+                        $sz = [BitConverter]::ToInt32($b, $o + 8)
+                        $pl = [int][BitConverter]::ToUInt16($b, $o + 12)
+                        if ($sz -lt 0 -or $pl -le 0 -or ($o + 14 + $pl) -gt $b.Length) { break }
+                        $pth = [System.Text.Encoding]::Unicode.GetString($b, $o + 14, $pl)
+                        [void]$raw.Add([pscustomobject]@{ Source = 'ShimCache'; Raw = $pth; Time = [datetime]::MinValue })
+                        $o = $o + 12 + $sz
+                        $cnt++
+                    }
+                }
+            }
+        } catch { Add-Coverage 'Execution history (ShimCache)' 'incomplete' ('ShimCache could not be read: ' + $_.Exception.Message) }
+    }
+    $map = @{}
+    foreach ($x in $raw) {
+        $k = ([string]$x.Raw).ToLower()
+        if (-not $k) { continue }
+        if (-not $map.ContainsKey($k)) { $map[$k] = [pscustomobject]@{ Raw = [string]$x.Raw; Sources = (New-Object System.Collections.ArrayList); Time = [datetime]::MinValue } }
+        $m = $map[$k]
+        if ($m.Sources -notcontains $x.Source) { [void]$m.Sources.Add($x.Source) }
+        if ($x.Time -gt $m.Time) { $m.Time = $x.Time }
+    }
+    $out = New-Object System.Collections.ArrayList
+    foreach ($m in $map.Values) {
+        $rp = Resolve-HistPath $m.Raw
+        [void]$out.Add([pscustomobject]@{ Raw = $m.Raw; Path = $rp.Path; Exists = $rp.Exists; Known = $rp.Known; Sources = @($m.Sources); Time = $m.Time })
+    }
+    return @($out)
+}
+
+function Invoke-HistoryScan {
+    param([switch]$AdminOnly)
+    $name = 'Execution History'
+    $isAdmin = Test-IsAdmin
+    $days = 30
+    try { $days = [int]$script:Cfg.Settings.HistoryDays } catch { }
+    if ($days -lt 1) { $days = 30 }
+    Start-ScanModule $name 0
+    if (-not $isAdmin) { Add-Coverage 'Execution history (ShimCache, BAM, Prefetch, Security log)' 'incomplete' 'needs administrator permission' }
+    $recs = @(Get-HistoryRecords -Days $days -IncludeUser (-not $AdminOnly) -IncludeAdmin $isAdmin)
+    $script:Mod.Total = $recs.Count + 1
+
+    if (Step-ScanModule 'Windows logging state') { Stop-ScanModule; return }
+    # 1) Was the history switched off or wiped?
+    try {
+        $pfOn = $null
+        try { $pfOn = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -ErrorAction Stop).EnablePrefetcher } catch { }
+        $svc = $null
+        try { $svc = Get-Service -Name 'SysMain' -ErrorAction Stop } catch { }
+        $off = (($null -ne $pfOn) -and ([int]$pfOn -eq 0)) -or (($null -ne $svc) -and ($svc.Status -ne 'Running'))
+        if ($off) {
+            $st = 'unknown'; if ($svc) { $st = [string]$svc.Status }
+            $ind = New-Object System.Collections.ArrayList
+            [void]$ind.Add((New-Indicator 'TraceCleared' 'Windows program-run history (Prefetch/SysMain) is switched off, so recent runs are not being recorded.'))
+            Add-Finding -Name 'Run history logging is off' -Key 'trace|prefetch-off' -Indicators $ind -Sig 'n/a' -Edition 'Bedrock' -Observed @("SysMain service: $st", "EnablePrefetcher: $pfOn", 'Some PCs have this off for performance; ask the player and check when it was changed.')
+        }
+    } catch { Add-ScanError $name 'logging state' $_.Exception.Message }
+    foreach ($lg in @(@('System', 104), @('Security', 1102))) {
+        if ($lg[0] -eq 'Security' -and -not $isAdmin) { continue }
+        try {
+            $evs = @(Get-WinEvent -FilterHashtable @{ LogName = $lg[0]; ProviderName = 'Microsoft-Windows-Eventlog'; Id = $lg[1] } -MaxEvents 3 -ErrorAction Stop)
+            if ($evs.Count -gt 0) {
+                $t = $evs[0].TimeCreated
+                Add-Event $t '' ('A Windows event log was cleared (' + $lg[0] + ' log, event ' + $lg[1] + ')')
+                if ($t -ge (Get-Date).AddDays(-$days)) {
+                    $ind = New-Object System.Collections.ArrayList
+                    [void]$ind.Add((New-Indicator 'TraceCleared' ('A Windows event log was cleared on ' + $t.ToString('yyyy-MM-dd HH:mm') + ' (' + $lg[0] + ' log).')))
+                    Add-Finding -Name ('Event log cleared (' + $lg[0] + ')') -Key ('trace|log-cleared-' + $lg[0].ToLower()) -Indicators $ind -Sig 'n/a' -Edition 'Bedrock' -Observed @('Clearing logs removes records of what ran. There are innocent reasons (maintenance, reinstall), so ask the player.')
+                } else { Add-Observation $name ('An event log was cleared on ' + $t.ToString('yyyy-MM-dd') + ', before the ' + $days + '-day window.') }
+            }
+        } catch {
+            if ($_.Exception.Message -notmatch '(?i)no events') { Add-Coverage ('Event log check (' + $lg[0] + ')') 'incomplete' ('could not be read: ' + $_.Exception.Message) }
+        }
+    }
+
+    # 2) Programs that ran
+    $ghosts = New-Object System.Collections.ArrayList
+    foreach ($r in $recs) {
+        if (Step-ScanModule $r.Raw) { break }
+        try {
+            $leaf = [IO.Path]::GetFileName($r.Raw)
+            if (-not $leaf) { $leaf = $r.Raw }
+            $m = [string]$r.Raw
+            if ($m.StartsWith($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) { $m = $m.Substring($env:USERPROFILE.Length) }
+            $onlyPf = (@($r.Sources).Count -eq 1 -and @($r.Sources)[0] -eq 'Prefetch')
+            $tok = $null
+            if (-not $onlyPf) { $tok = Find-Token $m }
+            $ck = Find-ClickerName $m
+            $ext = [IO.Path]::GetExtension($r.Raw).ToLower()
+            $inUser = ($r.Known -and (Test-PathLike $r.Path $script:UserDirs))
+            if (-not $tok -and -not $ck) {
+                if ($r.Known -and -not $r.Exists -and $inUser -and (@('.exe', '.dll', '.jar', '.bat', '.cmd', '.ps1', '.scr') -contains $ext) -and $r.Time -gt [datetime]::MinValue -and $ghosts.Count -lt 60) {
+                    [void]$ghosts.Add($r)
+                    Add-Event $r.Time $r.Path ('A program from a user folder was run and no longer exists: ' + $leaf + ' (' + ($r.Sources -join '/') + ')')
+                }
+                continue
+            }
+            $srcText = ($r.Sources -join ', ')
+            $ind = New-Object System.Collections.ArrayList
+            $obs = New-Object System.Collections.ArrayList
+            if ($tok) {
+                [void]$ind.Add((New-Indicator 'KnownName' ("name matches '" + $tok.Token + "' (" + $tok.Desc + ')') -EKey ('name:' + $tok.Token)))
+                [void]$ind.Add((New-Indicator 'InjectorTrace' ('Windows history (' + $srcText + ') shows this program was run') -EKey ('name:' + $tok.Token)))
+            }
+            if ($ck) { [void]$ind.Add((New-Indicator 'AutoClickerTool' ("name matches the known auto clicker pattern '" + $ck + "'") -EKey ('clk:' + $ck))) }
+            if ($r.Known -and -not $r.Exists) { [void]$ind.Add((New-Indicator 'DeletedAfterRun' ('Windows recorded this program (' + $srcText + ') but the file is no longer at ' + $r.Path))) }
+            $sha = ''
+            if ($r.Exists -and (@('.exe', '.dll') -contains $ext)) {
+                $sha = Get-Sha $r.Path
+                $fe = Get-FileEvidence -Path $r.Path -Edition 'Bedrock'
+                foreach ($x in $fe.Evidence) { [void]$ind.Add($x) }
+                foreach ($x in $fe.Lines) { [void]$obs.Add($x) }
+                foreach ($x in @(Find-DbHash $sha 'Bedrock')) { [void]$ind.Add($x) }
+            }
+            [void]$obs.Add('Seen in: ' + $srcText)
+            if ($r.Time -gt [datetime]::MinValue) {
+                [void]$obs.Add('Last recorded: ' + $r.Time.ToString('yyyy-MM-dd HH:mm:ss'))
+                Add-Event $r.Time $r.Path ('Windows recorded a run of ' + $leaf + ' (' + $srcText + ')')
+            }
+            [void]$obs.Add('UserAssist = launched from Explorer (time of last launch). BAM = last execution time. Prefetch = program ran. ShimCache and MUICache = Windows saw the program; no run time.')
+            $key = 'trace|hist|' + ([string]$r.Raw).ToLower()
+            if ($r.Exists) { $key = $r.Path.ToLower() }
+            Add-Finding -Name $leaf -Path $r.Path -Sha $sha -Key $key -Indicators $ind -Observed @($obs) -Sig 'n/a' -Edition 'Bedrock'
+        } catch { Add-ScanError $name ([string]$r.Raw) $_.Exception.Message }
+    }
+    if ($ghosts.Count -gt 0) {
+        $names = @($ghosts | Sort-Object Time -Descending | Select-Object -First 8 | ForEach-Object { [IO.Path]::GetFileName($_.Raw) })
+        Add-Observation $name ($ghosts.Count.ToString() + ' program(s) from user folders were run in the last ' + $days + ' days and no longer exist: ' + ($names -join ', ') + '. Unusual names are worth asking about; this alone is not proof.')
+        foreach ($g in @($ghosts | Sort-Object Time -Descending | Select-Object -First 10)) {
+            Add-Observation $name ('Ran, then removed: ' + [IO.Path]::GetFileName($g.Raw) + ' (' + ($g.Sources -join ', ') + ')') $g.Path $g.Time.ToString('yyyy-MM-dd HH:mm')
+        }
+    }
+    Stop-ScanModule
+}
+
 function Get-Counts {
     $h = @($script:Findings | Where-Object { $_.Class -eq 'HIGH' }).Count
     $s = @($script:Findings | Where-Object { $_.Class -eq 'SUSPICIOUS' }).Count
@@ -2758,7 +3368,7 @@ function Request-AdminTask {
     if (Test-Path -LiteralPath $res) {
         try {
             Import-TaskResults $res
-            if ($Task -eq 'Traces') { Clear-Coverage 'Windows traces (BAM/Prefetch)' }
+            if ($Task -eq 'Traces') { Clear-Coverage 'Windows traces (BAM/Prefetch)'; Clear-Coverage 'Execution history (ShimCache, BAM, Prefetch, Security log)' }
             if ($Task -eq 'Memory') { Clear-Coverage 'Memory integrity' }
             Write-Status ok ($Title + ' finished and was added to the results.')
             return $true
@@ -2781,7 +3391,7 @@ function Start-TaskChild {
     $code = 0
     try {
         switch ($Task) {
-            'Traces' { Invoke-InjectionScan -TracesOnly }
+            'Traces' { Invoke-InjectionScan -TracesOnly; Invoke-HistoryScan -AdminOnly }
             'Memory' { Invoke-MemoryScan; Invoke-StringScan -MemoryOnly }
             default  { throw "Unknown task '$Task'" }
         }
@@ -2800,7 +3410,7 @@ function Start-TaskChild {
 function Invoke-InjectionStep {
     Invoke-InjectionScan
     if (-not (Test-IsAdmin) -and $script:Cfg.Settings.ScanTraces -and -not $script:CancelAll) {
-        [void](Request-AdminTask 'Traces' 'The Windows traces check' 'It reads the list of programs Windows recorded as recently run (BAM and Prefetch). Windows only lets administrators read that list.')
+        [void](Request-AdminTask 'Traces' 'The Windows traces check' 'It reads the lists Windows keeps of programs that ran (BAM, Prefetch, ShimCache) and whether event logs were cleared. This catches injectors and clickers that were run and then deleted. Windows only lets administrators read these lists.')
     }
 }
 
@@ -2826,6 +3436,8 @@ function Invoke-ScanPass {
         if (-not $script:CancelAll -and ($s.ScanFiles -or $s.ScanMemory)) { Invoke-StringScan }
         if (-not $script:CancelAll -and $s.ScanMemory) { Invoke-MemoryScan }
         if (-not $script:CancelAll -and $s.ScanFiles) { Invoke-RecentFileScan }
+        if (-not $script:CancelAll) { Invoke-ClickerScan }
+        if (-not $script:CancelAll) { Invoke-HistoryScan }
     } else {
         if (-not $script:CancelAll -and $s.ScanMemory) { Invoke-StringScan -MemoryOnly; Invoke-MemoryScan }
     }
@@ -2870,6 +3482,9 @@ $script:FriendlyModule = @{
     'Memory Integrity Scanner'   = 'Hidden code inside Minecraft'
     'Injection Investigation'    = 'Signs of injector programs'
     'Recent File Activity'       = 'Recently downloaded or changed files'
+    'Auto Clicker Scanner'       = 'Auto clickers and click macros (known and unknown)'
+    'Execution History'          = 'Programs that ran before, even if they were deleted'
+    'Click Pattern Test'         = 'How the player clicks (15 second test)'
 }
 
 function Show-Completion {
@@ -3014,6 +3629,8 @@ function Invoke-FullScan {
     if (-not $script:CancelAll -and ($s.ScanFiles -or $s.ScanMemory)) { Invoke-StringScan }
     if (-not $script:CancelAll -and $s.ScanMemory) { Invoke-MemoryScan }
     if (-not $script:CancelAll -and $s.ScanFiles) { Invoke-RecentFileScan }
+        if (-not $script:CancelAll) { Invoke-ClickerScan }
+        if (-not $script:CancelAll) { Invoke-HistoryScan }
     if (-not $script:CancelAll -and $s.ScanTraces) { Invoke-InjectionStep }
     if (-not $script:CancelAll) { Invoke-MemoryElevationIfNeeded }
     Invoke-Correlation
@@ -3569,6 +4186,9 @@ function New-ReportObject {
         'String scan of added modules, executable/heap memory and Bedrock data files (plain, UTF-16, reversed, Base64, single-byte XOR, Lua escapes)',
         'Execution traces (BAM, Prefetch, running process names) matched against the indicator database',
         ('Recent .dll/.lua/.exe/.zip/.rar/.7z files in Downloads, Desktop, Documents, Temp, Public, Bedrock data (last ' + $script:Cfg.Settings.RecentDays + ' days)'),
+        'Auto clickers: running programs, recently run/changed .exe/.ahk/.py files, known clicker names, and click-sending behavior in program contents',
+        ('Execution history (last ' + $script:Cfg.Settings.HistoryDays + ' days): UserAssist, MUICache, and with administrator rights BAM, Prefetch, ShimCache and cleared-event-log checks'),
+        'Click pattern test (only when run): timing of left mouse button presses for 15 seconds; nothing else is recorded',
         'Not collected: passwords, browser data, cookies, documents, or any personal file contents'
     )
     $lim = @(
@@ -3576,6 +4196,8 @@ function New-ReportObject {
         'Kernel-mode, hypervisor-based or hardware cheats are outside the scope of a user-mode scan.',
         'Name-based indicators only match what is in the known-indicator database.',
         'Unsigned, unfamiliar or oddly named files are never treated as malicious on their own.',
+        'Unknown auto clickers are found by behavior and click timing, which can be fooled by clickers that randomize timing, hardware macros or mouse software.',
+        'Execution history only shows what Windows recorded; switching logging off or clearing it can hide a run.',
         'A clean result is not proof that no cheat was used.'
     )
     [pscustomobject]@{
@@ -4024,7 +4646,10 @@ function Show-MainMenu {
         @(11, 'Allowlist Management', 'Legitimate software that should not be flagged'),
         @(12, 'Settings', 'Scan options, report folder, appearance, indicators'),
         @(13, 'String Scanner', 'Obfuscation-aware cheat strings in modules, memory and scripts'),
-        @(14, 'Back', 'Return to the simple menu')
+        @(14, 'Auto Clicker Scanner', 'Known and unknown auto clickers, macros and scripts'),
+        @(15, 'Execution History', 'Programs that ran before, even if deleted'),
+        @(16, 'Click Pattern Test', '15 second test of how the player clicks'),
+        @(17, 'Back', 'Return to the simple menu')
     )
     foreach ($it in $items) {
         Write-Seg ('  [' + ([string]$it[0]).PadLeft(2) + '] ') 'Cyan' -NoNewline
@@ -4037,10 +4662,10 @@ function Show-MainMenu {
 function Start-AdvancedMenu {
     while ($true) {
         Show-MainMenu
-        $choice = Read-Choice 'Select an option (1-14)'
+        $choice = Read-Choice 'Select an option (1-17)'
         $num = 0
-        if (-not [int]::TryParse($choice, [ref]$num) -or $num -lt 1 -or $num -gt 14) {
-            Write-Status warn 'Invalid selection. Please enter a number from 1 to 14.'
+        if (-not [int]::TryParse($choice, [ref]$num) -or $num -lt 1 -or $num -gt 17) {
+            Write-Status warn 'Invalid selection. Please enter a number from 1 to 17.'
             Start-Sleep -Milliseconds 1000
             continue
         }
@@ -4049,7 +4674,7 @@ function Start-AdvancedMenu {
                 1  { Invoke-ScanAction 'Full System Scan' { Invoke-FullScan } }
                 2  { Invoke-ScanAction 'DLL Scanner' { Invoke-DllScan } }
                 3  { Invoke-ScanAction 'Lua Scanner' { Invoke-LuaScan } }
-                4  { Invoke-ScanAction 'Injection Investigation' { Invoke-InjectionStep; Invoke-Correlation } }
+                4  { Invoke-ScanAction 'Injection Investigation' { Invoke-InjectionStep; Invoke-HistoryScan; Invoke-ClickerScan; Invoke-Correlation } }
                 5  { Show-ProcessInspector }
                 6  { Invoke-ScanAction 'Memory Integrity Scanner' { Invoke-MemoryScan; Invoke-MemoryElevationIfNeeded } }
                 7  { Invoke-ScanAction 'Recent File Activity' { Invoke-RecentFileScan } }
@@ -4059,7 +4684,10 @@ function Start-AdvancedMenu {
                 11 { Show-AllowlistMenu }
                 12 { Show-SettingsMenu }
                 13 { Invoke-ScanAction 'String Scanner' { Invoke-StringScan; Invoke-MemoryElevationIfNeeded } }
-                14 { return }
+                14 { Invoke-ScanAction 'Auto Clicker Scanner' { Invoke-ClickerScan } }
+                15 { Invoke-ScanAction 'Execution History' { Invoke-InjectionStep; Invoke-HistoryScan; Invoke-Correlation } }
+                16 { Invoke-ScanAction 'Click Pattern Test' { Invoke-ClickTest } }
+                17 { return }
             }
         } catch {
             Write-Status bad ('Unexpected error: ' + $_.Exception.Message)
@@ -4084,10 +4712,11 @@ function Show-SimpleMenu {
         @(2, 'Full Scan', 'Everything below, plus a second check. 3-5 minutes. Recommended.'),
         @(3, 'Hidden Cheat Names', 'Finds cheat names even when they are disguised.'),
         @(4, 'Recent Files', 'Files that were downloaded or changed lately.'),
-        @(5, 'Windows Traces', 'Injector programs that were run recently (asks permission).'),
+        @(5, 'Windows Traces', 'Injectors and clickers that ran, even if deleted (asks permission).'),
         @(6, 'Last Report', 'Shows the report of your latest scan.'),
-        @(7, 'Advanced Menu', 'Single scanners, allowlist and settings.'),
-        @(8, 'Exit', '')
+        @(7, 'Click Test', '15 second test that spots auto-clicking by how it clicks.'),
+        @(8, 'Advanced Menu', 'Single scanners, allowlist and settings.'),
+        @(9, 'Exit', '')
     )
     foreach ($it in $items) {
         Write-Seg ('   [' + $it[0] + '] ') 'Cyan' -NoNewline
@@ -4108,8 +4737,8 @@ function Start-BedrockSS {
         Show-SimpleMenu
         $choice = Read-Choice 'Type a number and press Enter'
         $num = 0
-        if (-not [int]::TryParse($choice, [ref]$num) -or $num -lt 1 -or $num -gt 8) {
-            Write-Status warn 'Please type a number from 1 to 8.'
+        if (-not [int]::TryParse($choice, [ref]$num) -or $num -lt 1 -or $num -gt 9) {
+            Write-Status warn 'Please type a number from 1 to 9.'
             Start-Sleep -Milliseconds 1000
             continue
         }
@@ -4119,14 +4748,15 @@ function Start-BedrockSS {
                 2 { Invoke-ScanAction 'Full Scan' { Invoke-AutoBody } }
                 3 { Invoke-ScanAction 'Hidden Cheat Names' { Invoke-StringScan; Invoke-MemoryElevationIfNeeded } }
                 4 { Invoke-ScanAction 'Recent Files' { Invoke-RecentFileScan } }
-                5 { Invoke-ScanAction 'Windows Traces' { Invoke-InjectionStep; Invoke-Correlation } }
+                5 { Invoke-ScanAction 'Windows Traces' { Invoke-InjectionStep; Invoke-HistoryScan; Invoke-ClickerScan; Invoke-Correlation } }
                 6 {
                     $files = @(Get-ReportFiles)
                     if ($files.Count -eq 0) { Write-Status warn 'No report yet. Run a scan first.'; Wait-Enter }
                     else { Show-ReportViewer $files[0] }
                 }
-                7 { Start-AdvancedMenu }
-                8 {
+                7 { Invoke-ScanAction 'Click Pattern Test' { Invoke-ClickTest } }
+                8 { Start-AdvancedMenu }
+                9 {
                     Show-Header 'Goodbye'
                     Write-Status ok ('Closing BEDROCK SS. Reports are in: ' + $script:Cfg.Settings.ReportDir)
                     Write-Host ''
