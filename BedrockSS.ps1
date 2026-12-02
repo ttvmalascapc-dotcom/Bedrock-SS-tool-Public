@@ -575,7 +575,7 @@ function Register-Inspected {
 #  * STAFF = holds an access key signed by the owner's private key (verified here with the public key).
 #  * Every owner-only action calls Assert-Permission itself. Hiding a menu entry is never the only check.
 # ---------------------------------------------------------------------------
-$script:OwnerPublicKeyB64 = ''
+$script:OwnerPublicKeyB64 = 'RUNTMSAAAAD5QFd+zTkFzjABAIyabs86DOLw5zi1pRrBMYSsGDAz64gmxwWXRLbQpRGbObceovSY6MsTPJBs4fV4eAMEHLEB'
 # Optional HTTPS locations (same host as this script) for the owner's signed revocation list and signed policy.
 $script:RevocationUrl = ''
 $script:PolicyUrl     = ''
