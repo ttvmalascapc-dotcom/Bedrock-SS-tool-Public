@@ -11,13 +11,16 @@
 param(
     [string]$Task = '',
     [string]$ResultFile = '',
-    [switch]$Auto
+    [string]$AuthFile = '',
+    [switch]$Auto,
+    [switch]$OwnerSetup,
+    [switch]$OwnerRestore
 )
 
 Set-StrictMode -Version 1.0
 $ErrorActionPreference = 'Stop'
 
-$script:Version   = '2.3.0'
+$script:Version   = '2.4.0'
 $script:DbVersion = '2026.11.10'
 $script:Publisher = 'Malasca'
 $script:SelfPath  = ''
@@ -563,6 +566,893 @@ function Register-Inspected {
 }
 
 # ---------------------------------------------------------------------------
+# Access control: OWNER / STAFF roles, signed staff keys, protected owner storage
+#
+#  * The owner's PUBLIC verification key (ECDSA P-256) is embedded below. The matching PRIVATE key is
+#    created by -OwnerSetup, stays on the owner's PC and is protected with Windows DPAPI (current user)
+#    plus a restrictive folder ACL. It is never part of this script.
+#  * OWNER = this PC holds the private key that matches the embedded public key. Nothing else grants it.
+#  * STAFF = holds an access key signed by the owner's private key (verified here with the public key).
+#  * Every owner-only action calls Assert-Permission itself. Hiding a menu entry is never the only check.
+# ---------------------------------------------------------------------------
+$script:OwnerPublicKeyB64 = ''
+# Optional HTTPS locations (same host as this script) for the owner's signed revocation list and signed policy.
+$script:RevocationUrl = ''
+$script:PolicyUrl     = ''
+
+try { Add-Type -AssemblyName System.Security -ErrorAction Stop } catch { }
+
+$script:OwnerDir      = Join-Path $script:DataDir 'owner'
+$script:AuditDir      = Join-Path $script:DataDir 'audit'
+$script:StaffRepDir   = Join-Path $script:DataDir 'reports'
+$script:Auth          = [pscustomobject]@{ Role = 'NONE'; Id = ''; Name = ''; Exp = 0; Raw = '' }
+$script:OwnerKey      = $null
+$script:RevList       = $null
+$script:RevAt         = 0
+$script:SessionReports = New-Object System.Collections.ArrayList
+$script:DpapiEntropy  = [Text.Encoding]::UTF8.GetBytes('BedrockSS.v1.owner-store')
+$script:SelfHash      = ''
+if ($script:SelfPath -and (Test-Path -LiteralPath $script:SelfPath)) {
+    try { $script:SelfHash = (Get-FileHash -LiteralPath $script:SelfPath -Algorithm SHA256).Hash.ToLower() } catch { }
+}
+
+# ---- encoding / hashing helpers --------------------------------------------
+function ConvertTo-B64Url {
+    param([byte[]]$Bytes)
+    return ([Convert]::ToBase64String($Bytes)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function ConvertFrom-B64Url {
+    param([string]$Text)
+    $s = $Text.Replace('-', '+').Replace('_', '/')
+    $m = $s.Length % 4
+    if ($m -eq 1) { throw 'bad base64' }
+    if ($m -eq 2) { $s += '==' }
+    if ($m -eq 3) { $s += '=' }
+    return , ([Convert]::FromBase64String($s))
+}
+
+function Get-UnixNow { return [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+
+function Get-BytesSha256 {
+    param([byte[]]$Bytes)
+    $h = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($h.ComputeHash($Bytes)) -replace '-', '').ToLower() } finally { $h.Dispose() }
+}
+
+function Get-TextSha256 {
+    param([string]$Text)
+    return (Get-BytesSha256 ([Text.Encoding]::UTF8.GetBytes($Text)))
+}
+
+function Test-BytesEqual {
+    param([byte[]]$A, [byte[]]$B)
+    if ($A.Length -ne $B.Length) { return $false }
+    $d = 0
+    for ($i = 0; $i -lt $A.Length; $i++) { $d = $d -bor ($A[$i] -bxor $B[$i]) }
+    return ($d -eq 0)
+}
+
+# ---- DPAPI + file permissions ----------------------------------------------
+function Protect-Bytes {
+    param([byte[]]$Bytes)
+    return , ([System.Security.Cryptography.ProtectedData]::Protect($Bytes, $script:DpapiEntropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser))
+}
+
+function Unprotect-Bytes {
+    param([byte[]]$Bytes)
+    return , ([System.Security.Cryptography.ProtectedData]::Unprotect($Bytes, $script:DpapiEntropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser))
+}
+
+function Protect-Path {
+    # Folder readable only by the current Windows user and SYSTEM (inheritance from the parent is removed).
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $sys = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+        $acl = Get-Acl -LiteralPath $Path
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($r in @($acl.Access)) { [void]$acl.RemoveAccessRule($r) }
+        foreach ($sid in @($me, $sys)) {
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+        }
+        Set-Acl -LiteralPath $Path -AclObject $acl
+        return $true
+    } catch {
+        Write-Log 'WARN' ('Could not restrict folder permissions on ' + $Path + ': ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Initialize-PrivateDir {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { [void](Protect-Path $Path) }
+}
+
+# ---- signatures (ECDSA P-256, public key embedded, private key owner-only) --
+function Test-SignatureValid {
+    param([byte[]]$Data, [byte[]]$Sig)
+    try {
+        $blob = [Convert]::FromBase64String($script:OwnerPublicKeyB64)
+        $k = [System.Security.Cryptography.CngKey]::Import($blob, [System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+        $v = New-Object System.Security.Cryptography.ECDsaCng($k)
+        $v.HashAlgorithm = [System.Security.Cryptography.CngAlgorithm]::Sha256
+        $ok = $v.VerifyData($Data, $Sig)
+        $v.Dispose(); $k.Dispose()
+        return [bool]$ok
+    } catch { return $false }
+}
+
+function New-Signature {
+    param([byte[]]$Data)
+    if (-not $script:OwnerKey) { throw 'The owner key is not available.' }
+    $s = New-Object System.Security.Cryptography.ECDsaCng($script:OwnerKey)
+    $s.HashAlgorithm = [System.Security.Cryptography.CngAlgorithm]::Sha256
+    $sig = $s.SignData($Data)
+    return , $sig
+}
+
+function New-SignedText {
+    param([string]$Prefix, $Payload)
+    $json = $Payload | ConvertTo-Json -Compress -Depth 8
+    $p64 = ConvertTo-B64Url ([Text.Encoding]::UTF8.GetBytes($json))
+    $head = $Prefix + '.' + $p64
+    $sig = New-Signature ([Text.Encoding]::ASCII.GetBytes($head))
+    return ($head + '.' + (ConvertTo-B64Url $sig))
+}
+
+function Open-SignedText {
+    param([string]$Text, [string]$Prefix)
+    $r = [pscustomobject]@{ Valid = $false; Payload = $null; Why = '' }
+    try {
+        $parts = $Text.Trim().Split('.')
+        if ($parts.Count -ne 3 -or $parts[0] -ne $Prefix) { $r.Why = 'format'; return $r }
+        $head = $parts[0] + '.' + $parts[1]
+        $sig = ConvertFrom-B64Url $parts[2]
+        if ($sig.Length -ne 64) { $r.Why = 'signature'; return $r }
+        if (-not (Test-SignatureValid ([Text.Encoding]::ASCII.GetBytes($head)) $sig)) { $r.Why = 'signature'; return $r }
+        $json = [Text.Encoding]::UTF8.GetString((ConvertFrom-B64Url $parts[1]))
+        $r.Payload = ($json | ConvertFrom-Json)
+        $r.Valid = $true
+    } catch { $r.Why = 'unreadable' }
+    return $r
+}
+
+# ---- audit log (tamper-evident hash chain, owner-only folder) ---------------
+function Write-Audit {
+    param([string]$Event, [string]$Detail = '')
+    try {
+        Initialize-PrivateDir $script:AuditDir
+        $file = Join-Path $script:AuditDir 'audit.log'
+        $prev = ''
+        if (Test-Path -LiteralPath $file) {
+            $last = @(Get-Content -LiteralPath $file -Tail 1 -Encoding UTF8)
+            if ($last.Count -gt 0) { $f = ([string]$last[0]).Split('|'); if ($f.Count -eq 8) { $prev = $f[7] } }
+        }
+        $d = ($Detail -replace '[|\r\n]', ' ')
+        if ($d.Length -gt 300) { $d = $d.Substring(0, 300) }
+        $rec = ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + '|' + $env:COMPUTERNAME + '|' + $script:Auth.Role + '|' + $script:Auth.Id + '|' + $Event + '|' + $d + '|' + $prev)
+        Add-Content -LiteralPath $file -Value ($rec + '|' + (Get-TextSha256 $rec)) -Encoding UTF8
+    } catch { }
+}
+
+# ---- owner key handling -----------------------------------------------------
+function Get-OwnerKeyPath { return (Join-Path $script:OwnerDir 'owner.key') }
+
+function Unlock-OwnerKey {
+    # Only succeeds for the Windows user (on the PC) that ran -OwnerSetup / -OwnerRestore, and only when the
+    # stored key is the one whose public half is embedded in this script.
+    $p = Get-OwnerKeyPath
+    if (-not $script:OwnerPublicKeyB64) { return $null }
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    $blob = $null
+    try {
+        $blob = Unprotect-Bytes ([IO.File]::ReadAllBytes($p))
+        $key = [System.Security.Cryptography.CngKey]::Import($blob, [System.Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
+        $pub = [Convert]::ToBase64String($key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob))
+        if ($pub -ne $script:OwnerPublicKeyB64) { $key.Dispose(); return $null }
+        return $key
+    } catch { return $null }
+    finally { if ($blob) { [Array]::Clear($blob, 0, $blob.Length) } }
+}
+
+function Test-OwnerProof {
+    # Fresh challenge: the private key must sign a random nonce that the EMBEDDED public key accepts.
+    if ($script:Auth.Role -ne 'OWNER' -or -not $script:OwnerKey) { return $false }
+    try {
+        $nonce = New-Object byte[] 32
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create(); $rng.GetBytes($nonce); $rng.Dispose()
+        $sig = New-Signature $nonce
+        return (Test-SignatureValid $nonce $sig)
+    } catch { return $false }
+}
+
+function Save-OwnerKeyBlob {
+    param([byte[]]$PrivateBlob)
+    Initialize-PrivateDir $script:OwnerDir
+    [IO.File]::WriteAllBytes((Get-OwnerKeyPath), (Protect-Bytes $PrivateBlob))
+}
+
+# ---- staff keys -------------------------------------------------------------
+function Test-StaffToken {
+    param([string]$Token)
+    $res = [pscustomobject]@{ Ok = $false; Why = ''; Id = ''; Name = ''; Exp = 0 }
+    $o = Open-SignedText $Token 'BSS1'
+    if (-not $o.Valid) { $res.Why = 'This access key is not valid (it was not signed by the owner, or it is damaged).'; return $res }
+    try {
+        $p = $o.Payload
+        if ([string]$p.role -ne 'STAFF' -or [int]$p.v -ne 1) { $res.Why = 'This access key type is not supported.'; return $res }
+        $now = Get-UnixNow
+        if ([int64]$p.exp -le $now) { $res.Why = 'This access key has expired. Ask the owner for a new one.'; return $res }
+        if ([int64]$p.iat -gt ($now + 900)) { $res.Why = 'This PC clock is wrong (the key is dated in the future). Fix the date and time and try again.'; return $res }
+        $res.Id = [string]$p.id; $res.Name = [string]$p.name; $res.Exp = [int64]$p.exp; $res.Ok = $true
+    } catch { $res.Why = 'This access key is damaged.' }
+    return $res
+}
+
+function Update-RevocationList {
+    # Revocation list = owner-signed. Fetched when a URL is configured, otherwise / on failure the cached copy is used.
+    # A list with a LOWER serial than the cached one is ignored (rollback protection).
+    $now = Get-UnixNow
+    if ($script:RevAt -gt 0 -and ($now - $script:RevAt) -lt 60) { return [pscustomobject]@{ Have = [bool]($script:RevList -or -not $script:RevocationUrl); Online = $false } }
+    $script:RevAt = $now
+    $cache = Join-Path $script:DataDir 'revocations.sig'
+    $cached = $null
+    if (Test-Path -LiteralPath $cache) {
+        try { $c = Open-SignedText ([IO.File]::ReadAllText($cache)) 'REV1'; if ($c.Valid) { $cached = $c.Payload } } catch { }
+    }
+    $fresh = $null; $text = ''
+    if ($script:RevocationUrl) {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $text = [string](Invoke-WebRequest -UseBasicParsing -Uri $script:RevocationUrl -TimeoutSec 8 -Headers @{ 'Cache-Control' = 'no-cache' }).Content
+            $f = Open-SignedText $text 'REV1'
+            if ($f.Valid) { $fresh = $f.Payload }
+        } catch { $fresh = $null }
+    }
+    $use = $cached
+    if ($fresh -and ((-not $cached) -or ([int64]$fresh.serial -ge [int64]$cached.serial))) {
+        $use = $fresh
+        try { if (-not (Test-Path -LiteralPath $script:DataDir)) { New-Item -ItemType Directory -Path $script:DataDir -Force | Out-Null }; [IO.File]::WriteAllText($cache, $text.Trim()) } catch { }
+    }
+    if ($use) { $script:RevList = $use }
+    $have = [bool]$use
+    if (-not $script:RevocationUrl) { $have = $true }
+    return [pscustomobject]@{ Have = $have; Online = [bool]$fresh }
+}
+
+function Test-StaffLive {
+    # Re-checked on every privileged action, so revocation / expiry take effect on the next action.
+    if ($script:Auth.Role -ne 'STAFF') { return $false }
+    $t = Test-StaffToken $script:Auth.Raw
+    if (-not $t.Ok -or $t.Id -ne $script:Auth.Id) { return $false }
+    if ($script:Auth.Id -eq 'child') { return $true }
+    $r = Update-RevocationList
+    if (-not $r.Have) { return $false }
+    if ($script:RevList -and (@($script:RevList.revoked) -contains $script:Auth.Id)) { return $false }
+    return $true
+}
+
+# ---- permission checks ------------------------------------------------------
+# STAFF may only: Scan.Run, Report.Current. Everything else is OWNER only:
+#   Advanced.Open  Allowlist.Manage  Settings.Change  Db.Manage  Reports.History  Logs.View
+#   Staff.Manage  Policy.Manage  Release.Manage  Recovery.Manage  Config.Write
+function Test-Permission {
+    param([string]$Name)
+    switch ($script:Auth.Role) {
+        'OWNER' { return (Test-OwnerProof) }
+        'STAFF' {
+            if (@('Scan.Run', 'Report.Current') -notcontains $Name) { return $false }
+            return (Test-StaffLive)
+        }
+        default { return $false }
+    }
+}
+
+function Stop-Access {
+    param([string]$Why)
+    Write-Audit 'ACCESS_ENDED' $Why
+    Write-Host ''
+    Write-Status bad $Why
+    Start-Sleep -Seconds 3
+    exit 3
+}
+
+function Assert-Permission {
+    param([string]$Name)
+    if (Test-Permission $Name) { return $true }
+    if ($script:Auth.Role -eq 'STAFF' -and @('Scan.Run', 'Report.Current') -contains $Name) {
+        Stop-Access 'Your access key is no longer valid (revoked, expired, or it cannot be verified). Ask the owner for help.'
+    }
+    if ($script:Auth.Role -eq 'OWNER') { Stop-Access 'The owner key is no longer available on this PC.' }
+    Write-Audit 'DENIED' $Name
+    Write-Status warn 'This action is restricted to the owner.'
+    Start-Sleep -Milliseconds 1300
+    return $false
+}
+
+# ---- sign in ----------------------------------------------------------------
+function Initialize-Access {
+    param([string]$AuthFile = '')
+    if (-not $script:OwnerPublicKeyB64) {
+        Show-Header 'Access control'
+        Write-Status bad 'Access control is not set up in this copy of BEDROCK SS, so it will not run.'
+        Write-Seg '  The owner must run the one-time setup:  BedrockSS.ps1 -OwnerSetup' 'Gray'
+        return 'unconfigured'
+    }
+    try {
+        $k = [System.Security.Cryptography.CngKey]::Import([Convert]::FromBase64String($script:OwnerPublicKeyB64), [System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+        $k.Dispose()
+    } catch {
+        Show-Header 'Access control'
+        Write-Status bad 'The owner public key embedded in this script is damaged. Do not use this copy.'
+        return 'badkey'
+    }
+
+    # 1) OWNER: this Windows account holds the matching private key.
+    $key = Unlock-OwnerKey
+    if ($key) {
+        $script:OwnerKey = $key
+        $script:Auth = [pscustomobject]@{ Role = 'OWNER'; Id = 'owner'; Name = $env:USERNAME; Exp = 0; Raw = '' }
+        if (Test-OwnerProof) { Write-Audit 'LOGIN' 'owner'; return 'ok' }
+        $script:OwnerKey = $null
+        $script:Auth = [pscustomobject]@{ Role = 'NONE'; Id = ''; Name = ''; Exp = 0; Raw = '' }
+    }
+
+    # 2) STAFF: an access key signed by the owner.
+    $token = ''
+    if ($AuthFile) {
+        try { if (Test-Path -LiteralPath $AuthFile) { $token = ([IO.File]::ReadAllText($AuthFile)).Trim() } } catch { }
+        try { Remove-Item -LiteralPath $AuthFile -Force -ErrorAction SilentlyContinue } catch { }
+        $t = Test-StaffToken $token
+        if (-not $t.Ok) { Write-Audit 'LOGIN_FAILED' 'child ticket'; return 'denied' }
+        $script:Auth = [pscustomobject]@{ Role = 'STAFF'; Id = $t.Id; Name = $t.Name; Exp = $t.Exp; Raw = $token }
+        return 'ok'
+    }
+
+    Show-Header 'Staff sign in'
+    Write-Seg '  Enter the staff access key the owner gave you. It is not saved on this PC.' 'Gray'
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        Write-Host ''
+        $token = Read-Choice 'Access key'
+        if (-not $token) { continue }
+        $t = Test-StaffToken $token
+        if (-not $t.Ok) { Write-Status warn $t.Why; Write-Audit 'LOGIN_FAILED' ('attempt ' + $attempt); continue }
+        $script:Auth = [pscustomobject]@{ Role = 'STAFF'; Id = $t.Id; Name = $t.Name; Exp = $t.Exp; Raw = $token }
+        if (-not (Test-StaffLive)) {
+            $script:Auth = [pscustomobject]@{ Role = 'NONE'; Id = ''; Name = ''; Exp = 0; Raw = '' }
+            $msg = 'This access key was revoked by the owner.'
+            if ($script:RevocationUrl -and -not $script:RevList) { $msg = 'Could not check whether this key is still valid (no internet and no saved revocation list). Connect to the internet and try again.' }
+            Write-Status bad $msg
+            Write-Audit 'LOGIN_FAILED' ('key ' + $t.Id + ' rejected')
+            return 'denied'
+        }
+        Write-Audit 'LOGIN' ('staff ' + $t.Name)
+        return 'ok'
+    }
+    Write-Status bad 'No valid access key was entered.'
+    return 'denied'
+}
+
+function Get-ChildTicket {
+    # Short-lived key for the elevated child window (it must also be authorized).
+    if ($script:Auth.Role -eq 'OWNER') {
+        $now = Get-UnixNow
+        return (New-SignedText 'BSS1' ([ordered]@{ v = 1; id = 'child'; name = 'elevated-check'; role = 'STAFF'; iat = $now; exp = ($now + 900) }))
+    }
+    return $script:Auth.Raw
+}
+
+# ---- policy (owner-signed allowlist / databases that reach staff) ------------
+function Read-OwnerConfig {
+    $p = Join-Path $script:OwnerDir 'config.dat'
+    try {
+        if (Test-Path -LiteralPath $p) {
+            $json = [Text.Encoding]::UTF8.GetString((Unprotect-Bytes ([IO.File]::ReadAllBytes($p))))
+            return ($json | ConvertFrom-Json)
+        }
+        if (Test-Path -LiteralPath $script:ConfigPath) {   # legacy plain-text file: migrated to the protected store on the next save
+            return (Get-Content -LiteralPath $script:ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+        }
+    } catch { Write-Log 'WARN' ('Owner settings could not be read, defaults loaded: ' + $_.Exception.Message) }
+    return $null
+}
+
+function Read-PolicyConfig {
+    # STAFF never read a local config file. They only accept a policy that is signed by the owner.
+    $cache = Join-Path $script:DataDir 'policy.sig'
+    $cached = $null; $fresh = $null; $text = ''
+    if (Test-Path -LiteralPath $cache) {
+        try { $c = Open-SignedText ([IO.File]::ReadAllText($cache)) 'POL1'; if ($c.Valid) { $cached = $c.Payload } else { Write-Audit 'TAMPER' 'cached policy failed signature check' } } catch { }
+    }
+    if ($script:PolicyUrl) {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $text = [string](Invoke-WebRequest -UseBasicParsing -Uri $script:PolicyUrl -TimeoutSec 10 -Headers @{ 'Cache-Control' = 'no-cache' }).Content
+            $f = Open-SignedText $text 'POL1'
+            if ($f.Valid) { $fresh = $f.Payload }
+        } catch { $fresh = $null }
+    }
+    $use = $cached
+    if ($fresh -and ((-not $cached) -or ([int64]$fresh.serial -ge [int64]$cached.serial))) {
+        $use = $fresh
+        try { if (-not (Test-Path -LiteralPath $script:DataDir)) { New-Item -ItemType Directory -Path $script:DataDir -Force | Out-Null }; [IO.File]::WriteAllText($cache, $text.Trim()) } catch { }
+    }
+    return $use
+}
+
+function Get-ReportDir {
+    if ($script:Auth.Role -eq 'OWNER') {
+        $d = [string]$script:Cfg.Settings.ReportDir
+        $legacy = Join-Path ([Environment]::GetFolderPath('Desktop')) 'BedrockSS_Reports'
+        if (-not $d -or $d -eq $legacy) { $d = Join-Path $script:OwnerDir 'reports' }
+        return $d
+    }
+    $id = $script:Auth.Id; if (-not $id) { $id = 'unknown' }
+    return (Join-Path (Join-Path $script:StaffRepDir 'staff') $id)
+}
+
+# ---- passphrase-encrypted recovery backup -----------------------------------
+function Read-SecretText {
+    param([string]$Prompt)
+    Write-Seg ('  ' + $Prompt + ' ' + $script:G.Info + ' ') 'Cyan' -NoNewline
+    $ss = Read-Host -AsSecureString
+    $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
+}
+
+function New-KdfBytes {
+    param([string]$Password, [byte[]]$Salt, [int]$Iter, [string]$Kdf, [int]$Count)
+    if ($Kdf -eq 'S256') { $d = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Password, $Salt, $Iter, [System.Security.Cryptography.HashAlgorithmName]::SHA256) }
+    else { $d = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Password, $Salt, $Iter) }
+    try { return , ($d.GetBytes($Count)) } finally { $d.Dispose() }
+}
+
+function Protect-WithPassphrase {
+    param([byte[]]$Plain, [string]$Password)
+    $salt = New-Object byte[] 16; $iv = New-Object byte[] 16
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create(); $rng.GetBytes($salt); $rng.GetBytes($iv); $rng.Dispose()
+    $kdf = 'S256'; $iter = 600000
+    try { $km = New-KdfBytes $Password $salt $iter $kdf 64 }
+    catch { $kdf = 'S1'; $iter = 1300000; $km = New-KdfBytes $Password $salt $iter $kdf 64 }
+    $encKey = [byte[]]($km[0..31]); $macKey = [byte[]]($km[32..63])
+    $aes = [System.Security.Cryptography.Aes]::Create()
+    $aes.KeySize = 256; $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC; $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+    $aes.Key = $encKey; $aes.IV = $iv
+    $ct = $aes.CreateEncryptor().TransformFinalBlock($Plain, 0, $Plain.Length)
+    $aes.Dispose()
+    $head = 'BSSBAK1.' + $kdf + '.' + $iter + '.' + (ConvertTo-B64Url $salt) + '.' + (ConvertTo-B64Url $iv) + '.' + (ConvertTo-B64Url $ct)
+    $hm = [System.Security.Cryptography.HMACSHA256]::new($macKey)
+    $mac = $hm.ComputeHash([Text.Encoding]::ASCII.GetBytes($head))
+    $hm.Dispose()
+    return ($head + '.' + (ConvertTo-B64Url $mac))
+}
+
+function Unprotect-WithPassphrase {
+    param([string]$Text, [string]$Password)
+    try {
+        $p = $Text.Trim().Split('.')
+        if ($p.Count -ne 7 -or $p[0] -ne 'BSSBAK1') { return $null }
+        $kdf = $p[1]; $iter = [int]$p[2]
+        if (($kdf -ne 'S256' -and $kdf -ne 'S1') -or $iter -lt 100000 -or $iter -gt 5000000) { return $null }
+        $salt = ConvertFrom-B64Url $p[3]; $iv = ConvertFrom-B64Url $p[4]; $ct = ConvertFrom-B64Url $p[5]; $mac = ConvertFrom-B64Url $p[6]
+        $km = New-KdfBytes $Password $salt $iter $kdf 64
+        $encKey = [byte[]]($km[0..31]); $macKey = [byte[]]($km[32..63])
+        $hm = [System.Security.Cryptography.HMACSHA256]::new($macKey)
+        $calc = $hm.ComputeHash([Text.Encoding]::ASCII.GetBytes(($p[0..5] -join '.')))
+        $hm.Dispose()
+        if (-not (Test-BytesEqual $calc $mac)) { return $null }
+        $aes = [System.Security.Cryptography.Aes]::Create()
+        $aes.KeySize = 256; $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC; $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+        $aes.Key = $encKey; $aes.IV = $iv
+        $pt = $aes.CreateDecryptor().TransformFinalBlock($ct, 0, $ct.Length)
+        $aes.Dispose()
+        return , $pt
+    } catch { return $null }
+}
+
+function Read-NewPassphrase {
+    Write-Seg '  Choose a recovery passphrase (14+ characters). Without it AND the recovery file, a lost owner key cannot be restored.' 'Gray'
+    $a = Read-SecretText 'Recovery passphrase'
+    if ($a.Length -lt 14) { Write-Status warn 'Too short (minimum 14 characters).'; return $null }
+    $b = Read-SecretText 'Repeat passphrase'
+    if ($a -ne $b) { Write-Status warn 'The two entries do not match.'; return $null }
+    return $a
+}
+
+function Save-RecoveryFile {
+    param([byte[]]$PrivateBlob)
+    $pw = Read-NewPassphrase
+    if (-not $pw) { return '' }
+    $def = [Environment]::GetFolderPath('MyDocuments')
+    $dir = Read-Choice ('Folder for the recovery file (Enter = ' + $def + ')')
+    if (-not $dir) { $dir = $def }
+    try {
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $file = Join-Path $dir ('BedrockSS-owner-recovery-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.bssbak')
+        [IO.File]::WriteAllText($file, (Protect-WithPassphrase $PrivateBlob $pw))
+        return $file
+    } catch { Write-Status bad ('Could not write the recovery file: ' + $_.Exception.Message); return '' }
+}
+
+# ---- launch command / release helper ----------------------------------------
+function New-LaunchCommand {
+    param([string]$Url, [string]$Hash)
+    $tpl = @'
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$u='@@URL@@';$h='@@HASH@@';$f=Join-Path $env:TEMP ('BedrockSS_'+[guid]::NewGuid().ToString('N')+'.ps1');try{[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$r=Invoke-WebRequest -UseBasicParsing -Uri $u -TimeoutSec 30 -Headers @{'Cache-Control'='no-cache'};$b=$r.RawContentStream.ToArray();$a=([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)) -replace '-','').ToLower();if($a -ne $h){Write-Host ('ERROR: hash mismatch - refusing to run. Expected '+$h+' but received '+$a) -ForegroundColor Red;return};[IO.File]::WriteAllBytes($f,$b);powershell -NoProfile -ExecutionPolicy Bypass -File $f}catch{Write-Host ('ERROR: download failed - '+$_.Exception.Message) -ForegroundColor Red}finally{if(Test-Path $f){Remove-Item $f -Force -ErrorAction SilentlyContinue}}"
+'@
+    return $tpl.Trim().Replace('@@URL@@', $Url).Replace('@@HASH@@', $Hash)
+}
+
+function Write-ReleaseInfo {
+    if (-not $script:SelfPath -or -not (Test-Path -LiteralPath $script:SelfPath)) {
+        Write-Status warn 'Run BEDROCK SS from a saved copy of BedrockSS.ps1 (not the temporary downloaded copy) to use the release helper.'
+        return
+    }
+    $hash = (Get-FileHash -LiteralPath $script:SelfPath -Algorithm SHA256).Hash.ToLower()
+    $urlFile = Join-Path $script:OwnerDir 'release-url.txt'
+    $url = ''
+    try { if (Test-Path -LiteralPath $urlFile) { $url = ([IO.File]::ReadAllText($urlFile)).Trim() } } catch { }
+    $hint = ''; if ($url) { $hint = ' (Enter keeps ' + $url + ')' }
+    $in = Read-Choice ('Published HTTPS URL of BedrockSS.ps1' + $hint)
+    if ($in) { $url = $in.Trim() }
+    Write-Host ''
+    Write-Seg ('  SHA-256 of ' + $script:SelfPath) 'Gray'
+    Write-Seg ('  ' + $hash) 'White'
+    if (-not $url) { Write-Status info 'Enter the published URL to get the staff launch command.'; return }
+    if ($url -notmatch '^https://[^\s"''`^&|<>%]+$') { Write-Status warn 'That does not look like a safe HTTPS URL.'; return }
+    try { Initialize-PrivateDir $script:OwnerDir; [IO.File]::WriteAllText($urlFile, $url) } catch { }
+    Write-Status info 'Checking the published copy ...'
+    $match = $false
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $r = Invoke-WebRequest -UseBasicParsing -Uri $url -TimeoutSec 30 -Headers @{ 'Cache-Control' = 'no-cache' }
+        $ph = Get-BytesSha256 ($r.RawContentStream.ToArray())
+        if ($ph -eq $hash) { $match = $true; Write-Status ok 'The published file matches this file.' }
+        else { Write-Status bad ('The published file is DIFFERENT (SHA-256 ' + $ph + '). Upload this file before giving staff the command, or staff will be refused.') }
+    } catch { Write-Status warn ('Could not download the published file to compare: ' + $_.Exception.Message) }
+    $cmd = New-LaunchCommand $url $hash
+    Write-Host ''
+    Write-Seg '  Staff launch command (paste into CMD):' 'Cyan'
+    Write-Host ''
+    Write-Host $cmd
+    Write-Host ''
+    try { Set-Clipboard -Value $cmd; Write-Status ok 'Copied to the clipboard.' } catch { }
+    if (-not $match) { Write-Status warn 'Do not hand this command out until the published file matches.' }
+    Write-Audit 'RELEASE_INFO' ('hash ' + $hash.Substring(0, 12))
+}
+
+# ---- one-time owner setup / restore -----------------------------------------
+function Set-EmbeddedOwnerKey {
+    param([string]$PubB64)
+    if (-not $script:SelfPath -or -not (Test-Path -LiteralPath $script:SelfPath)) { return $false }
+    try {
+        $raw = [IO.File]::ReadAllText($script:SelfPath)
+        $pat = '(?m)^\$script:OwnerPublicKeyB64 = ''[^'']*'''
+        if (-not [regex]::IsMatch($raw, $pat)) { return $false }
+        $new = '$script:OwnerPublicKeyB64 = ''' + $PubB64 + ''''
+        $mm = ([regex]$pat).Match($raw)
+        $out = $raw.Substring(0, $mm.Index) + $new + $raw.Substring($mm.Index + $mm.Length)
+        [IO.File]::WriteAllText($script:SelfPath, $out, (New-Object System.Text.UTF8Encoding($false)))
+        try { $script:SelfHash = (Get-FileHash -LiteralPath $script:SelfPath -Algorithm SHA256).Hash.ToLower() } catch { }
+        return $true
+    } catch { return $false }
+}
+
+function Invoke-OwnerSetup {
+    param([switch]$Rotate)
+    if (-not $script:Cfg) { $script:Cfg = New-DefaultConfig }
+    Initialize-Console
+    Show-Header 'Owner setup'
+    $keyPath = Get-OwnerKeyPath
+    if ((Test-Path -LiteralPath $keyPath) -and -not $Rotate) {
+        Write-Status bad 'An owner key already exists for this Windows account.'
+        Write-Seg '  Use the Owner Console to rotate it, or -OwnerRestore to restore from a backup.' 'Gray'
+        return
+    }
+    if ($script:OwnerPublicKeyB64 -and -not $Rotate) {
+        Write-Status bad 'This copy of BEDROCK SS already belongs to an owner, so first-time setup is closed.'
+        Write-Seg '  Owner: restore with -OwnerRestore and your recovery file, or rotate from the Owner Console.' 'Gray'
+        Write-Seg '  Last resort if both are lost: clear the quoted key on the $script:OwnerPublicKeyB64 line in YOUR copy, then run -OwnerSetup again.' 'Gray'
+        Write-Audit 'SETUP_REFUSED' 'script already has an owner key'
+        return
+    }
+    Write-Seg '  Run this ONLY on your own PC, signed in to your own Windows account.' 'Yellow'
+    Write-Seg '  It creates your owner key. The private key is protected by Windows (DPAPI) for this account only.' 'Gray'
+    Write-Seg '  Staff cannot become owner by running this: they would get a key that does not match the public key in the script.' 'Gray'
+    if ($Rotate) { Write-Status warn 'ROTATING the owner key invalidates ALL staff keys until you publish a script with the new public key.' }
+    Write-Host ''
+    $phrase = 'I AM THE OWNER'; if ($Rotate) { $phrase = 'ROTATE' }
+    $c = Read-Choice ('Type ' + $phrase + ' to continue')
+    if ($c -cne $phrase) { Write-Status info 'Cancelled. Nothing was created.'; return }
+
+    $kp = New-Object System.Security.Cryptography.CngKeyCreationParameters
+    $kp.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
+    $key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::ECDsaP256, $null, $kp)
+    $priv = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
+    $pub = [Convert]::ToBase64String($key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob))
+    $key.Dispose()
+    try {
+        Write-Host ''
+        $rec = ''
+        while (-not $rec) {
+            $rec = Save-RecoveryFile $priv
+            if (-not $rec) {
+                $again = Read-Choice 'Try again? (Y = yes, N = abort setup; a key without a recovery file is risky)'
+                if ($again -notmatch '^[Yy]') { Write-Status warn 'Setup aborted. Nothing was saved.'; return }
+            }
+        }
+        Initialize-PrivateDir $script:OwnerDir
+        if ($Rotate -and (Test-Path -LiteralPath $keyPath)) { Copy-Item -LiteralPath $keyPath -Destination ($keyPath + '.prev') -Force }
+        Save-OwnerKeyBlob $priv
+        Write-Audit 'OWNER_KEY_CREATED' ($(if ($Rotate) { 'rotated' } else { 'initial' }))
+    } finally { [Array]::Clear($priv, 0, $priv.Length) }
+
+    Write-Host ''
+    Write-Status ok 'Owner key created and protected.'
+    Write-Seg ('  Recovery file: ' + $rec) 'White'
+    Write-Seg '  Store it OFFLINE (USB stick / password manager). Keep the passphrase somewhere different.' 'Yellow'
+    Write-Host ''
+    $line = '$script:OwnerPublicKeyB64 = ''' + $pub + ''''
+    $done = $false
+    $a = Read-Choice 'Embed the public key into this script file now? (Y/N)'
+    if ($a -match '^[Yy]') {
+        $done = Set-EmbeddedOwnerKey $pub
+        if ($done) { Write-Status ok 'Embedded. The script file changed, so its SHA-256 changed too.' }
+        else { Write-Status warn 'Could not edit this file automatically (run from a saved copy, not a temporary one).' }
+    }
+    if (-not $done) {
+        Write-Seg '  Replace the line that starts with $script:OwnerPublicKeyB64 in BedrockSS.ps1 by:' 'Cyan'
+        Write-Host $line
+    }
+    Write-Host ''
+    Write-Seg '  Next: publish the edited script, then use  Owner Console > Release helper  (or run the line below again)' 'Gray'
+    Write-Seg '  to get the new SHA-256 and the staff launch command. Then issue staff keys in the Owner Console.' 'Gray'
+    if ($done) { Write-Host ''; Write-ReleaseInfo }
+    Wait-Enter 'Press Enter to close'
+}
+
+function Invoke-OwnerRestore {
+    if (-not $script:Cfg) { $script:Cfg = New-DefaultConfig }
+    Initialize-Console
+    Show-Header 'Owner restore'
+    $keyPath = Get-OwnerKeyPath
+    if (Test-Path -LiteralPath $keyPath) {
+        $c = Read-Choice 'An owner key already exists here. Type OVERWRITE to replace it'
+        if ($c -cne 'OVERWRITE') { Write-Status info 'Cancelled.'; return }
+    }
+    $file = (Read-Choice 'Path of your recovery file (.bssbak)').Trim('"')
+    if (-not $file -or -not (Test-Path -LiteralPath $file)) { Write-Status bad 'File not found.'; return }
+    $pw = Read-SecretText 'Recovery passphrase'
+    $priv = Unprotect-WithPassphrase ([IO.File]::ReadAllText($file)) $pw
+    if (-not $priv) { Write-Status bad 'Wrong passphrase, or the file is damaged.'; Write-Audit 'RESTORE_FAILED' ''; return }
+    try {
+        $key = [System.Security.Cryptography.CngKey]::Import($priv, [System.Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
+        $pub = [Convert]::ToBase64String($key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob))
+        $key.Dispose()
+        if ($script:OwnerPublicKeyB64 -and $pub -ne $script:OwnerPublicKeyB64) {
+            Write-Status bad 'This recovery key does not match the public key embedded in this script copy. Nothing was restored.'
+            Write-Seg '  Use the script version that contains the matching key, or rotate the key (-OwnerSetup).' 'Gray'
+            return
+        }
+        Save-OwnerKeyBlob $priv
+        Write-Audit 'OWNER_KEY_RESTORED' ''
+        Write-Status ok 'Owner key restored for this Windows account. Start BEDROCK SS normally to sign in as owner.'
+        if (-not $script:OwnerPublicKeyB64) { Write-Seg ('  Public key line:  $script:OwnerPublicKeyB64 = ''' + $pub + '''') 'Gray' }
+    } catch { Write-Status bad ('Restore failed: ' + $_.Exception.Message) }
+    finally { [Array]::Clear($priv, 0, $priv.Length) }
+    Wait-Enter 'Press Enter to close'
+}
+
+# ---- owner console ----------------------------------------------------------
+function Read-StaffStore {
+    $s = [pscustomobject]@{ Serial = 0; Staff = @() }
+    $p = Join-Path $script:OwnerDir 'staff.dat'
+    if (Test-Path -LiteralPath $p) {
+        try {
+            $j = [Text.Encoding]::UTF8.GetString((Unprotect-Bytes ([IO.File]::ReadAllBytes($p)))) | ConvertFrom-Json
+            $s.Serial = [int64]$j.Serial; $s.Staff = @($j.Staff)
+        } catch { Write-Log 'WARN' 'Staff records could not be read.' }
+    }
+    return $s
+}
+
+function Save-StaffStore {
+    param($Store)
+    Initialize-PrivateDir $script:OwnerDir
+    $json = ([pscustomobject]@{ Serial = $Store.Serial; Staff = @($Store.Staff) }) | ConvertTo-Json -Depth 5
+    [IO.File]::WriteAllBytes((Join-Path $script:OwnerDir 'staff.dat'), (Protect-Bytes ([Text.Encoding]::UTF8.GetBytes($json))))
+}
+
+function Save-RevocationList {
+    $st = Read-StaffStore
+    $ids = @($st.Staff | Where-Object { $_.Revoked } | ForEach-Object { [string]$_.Id })
+    $text = New-SignedText 'REV1' ([ordered]@{ v = 1; serial = $st.Serial; issued = (Get-UnixNow); revoked = $ids })
+    Initialize-PrivateDir $script:OwnerDir
+    $path = Join-Path $script:OwnerDir 'revocations.sig'
+    [IO.File]::WriteAllText($path, $text)
+    try { [IO.File]::WriteAllText((Join-Path $script:DataDir 'revocations.sig'), $text) } catch { }
+    return $path
+}
+
+function Show-StaffKeys {
+    param($St)
+    $rows = @(); $i = 0
+    $now = Get-UnixNow
+    foreach ($s in @($St.Staff)) {
+        $i++
+        $state = 'Active'
+        if ($s.Revoked) { $state = 'REVOKED' } elseif ([int64]$s.Exp -le $now) { $state = 'Expired' }
+        $exp = [DateTimeOffset]::FromUnixTimeSeconds([int64]$s.Exp).LocalDateTime.ToString('yyyy-MM-dd')
+        $rows += [pscustomobject]@{ N = [string]$i; Name = [string]$s.Name; Id = [string]$s.Id; Expires = $exp; State = $state }
+    }
+    if ($rows.Count -eq 0) { Write-Seg '  No staff keys issued yet.' 'DarkGray'; return }
+    Write-Table $rows @(
+        @{ Key = 'N'; Title = '#'; Width = 3 }, @{ Key = 'Name'; Title = 'Staff'; Width = 24 }, @{ Key = 'Id'; Title = 'Key id'; Width = 12 },
+        @{ Key = 'Expires'; Title = 'Expires'; Width = 12 }, @{ Key = 'State'; Title = 'State'; Width = 10 }
+    )
+}
+
+function Invoke-IssueStaffKey {
+    if (-not (Assert-Permission 'Staff.Manage')) { return }
+    Show-Header 'Issue a staff access key'
+    $name = Read-Choice 'Staff name (letters, numbers, space . _ -)'
+    if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$') { Write-Status warn 'Invalid name.'; Wait-Enter; return }
+    $days = 30
+    $d = Read-Choice 'Valid for how many days? (1-365, Enter = 30)'
+    if ($d) { $n = 0; if ([int]::TryParse($d, [ref]$n) -and $n -ge 1 -and $n -le 365) { $days = $n } else { Write-Status warn 'Invalid number of days.'; Wait-Enter; return } }
+    $now = Get-UnixNow
+    $id = ([guid]::NewGuid().ToString('N')).Substring(0, 10)
+    $exp = $now + ([int64]$days * 86400)
+    $token = New-SignedText 'BSS1' ([ordered]@{ v = 1; id = $id; name = $name; role = 'STAFF'; iat = $now; exp = $exp })
+    $st = Read-StaffStore
+    $st.Staff = @($st.Staff) + [pscustomobject]@{ Id = $id; Name = $name; Issued = $now; Exp = $exp; Revoked = $false; RevokedAt = 0 }
+    Save-StaffStore $st
+    Write-Audit 'KEY_ISSUED' ($id + ' ' + $name + ' ' + $days + 'd')
+    Write-Host ''
+    Write-Status ok ('Key created for ' + $name + ' (valid ' + $days + ' days).')
+    Write-Seg '  Give it to them privately. It is shown ONLY now and is not stored; only its id is kept.' 'Yellow'
+    Write-Host ''
+    Write-Host $token
+    Write-Host ''
+    try { Set-Clipboard -Value $token; Write-Status ok 'Copied to the clipboard.' } catch { }
+    Wait-Enter
+}
+
+function Invoke-RevokeStaffKey {
+    if (-not (Assert-Permission 'Staff.Manage')) { return }
+    Show-Header 'Revoke a staff access key'
+    $st = Read-StaffStore
+    Show-StaffKeys $st
+    if (@($st.Staff).Count -eq 0) { Wait-Enter; return }
+    $n = Read-Choice 'Number to revoke (Enter to cancel)'
+    $idx = 0
+    if (-not [int]::TryParse($n, [ref]$idx) -or $idx -lt 1 -or $idx -gt @($st.Staff).Count) { return }
+    $s = @($st.Staff)[$idx - 1]
+    $s.Revoked = $true; $s.RevokedAt = (Get-UnixNow)
+    $st.Serial = [int64]$st.Serial + 1
+    Save-StaffStore $st
+    $path = Save-RevocationList
+    Write-Audit 'KEY_REVOKED' ([string]$s.Id + ' ' + [string]$s.Name)
+    Write-Host ''
+    Write-Status ok ('Key ' + [string]$s.Id + ' (' + [string]$s.Name + ') is revoked.')
+    Write-Seg ('  Signed revocation list: ' + $path) 'White'
+    if ($script:RevocationUrl) { Write-Seg ('  Upload it to ' + $script:RevocationUrl + ' - staff are refused at their next action once they can see it.') 'Gray' }
+    else { Write-Seg '  No revocation URL is configured in this script, so staff PCs cannot see revocations yet.' 'Yellow'
+           Write-Seg '  Set $script:RevocationUrl, republish the script, and upload revocations.sig there. Until then the key only stops working when it expires.' 'Yellow' }
+    Wait-Enter
+}
+
+function Show-AuditLog {
+    if (-not (Assert-Permission 'Logs.View')) { return }
+    $filter = 'A'
+    while ($true) {
+        Show-Header 'Audit log'
+        $file = Join-Path $script:AuditDir 'audit.log'
+        if (-not (Test-Path -LiteralPath $file)) { Write-Status info 'No audit entries on this PC yet.'; Wait-Enter; return }
+        $lines = @(Get-Content -LiteralPath $file -Encoding UTF8)
+        $prev = ''; $bad = 0; $n = 0
+        foreach ($l in $lines) {
+            $n++
+            $f = ([string]$l).Split('|')
+            if ($f.Count -ne 8 -or $f[6] -ne $prev -or (Get-TextSha256 ($f[0..6] -join '|')) -ne $f[7]) { $bad = $n; break }
+            $prev = $f[7]
+        }
+        if ($bad -eq 0) { Write-Status ok ('Hash chain intact (' + $lines.Count + ' entries).') }
+        else { Write-Status bad ('Hash chain BROKEN at entry ' + $bad + ': the log was edited or damaged.') }
+        Write-Host ''
+        $rows = @()
+        foreach ($l in @($lines | Select-Object -Last 200)) {
+            $f = ([string]$l).Split('|')
+            if ($f.Count -ne 8) { continue }
+            if ($filter -eq 'S' -and $f[2] -ne 'STAFF') { continue }
+            $rows += [pscustomobject]@{ When = $f[0]; Machine = $f[1]; Role = $f[2]; Id = $f[3]; Event = $f[4]; Detail = $f[5] }
+        }
+        $rows = @($rows | Select-Object -Last 25)
+        Write-Table $rows @(
+            @{ Key = 'When'; Title = 'When'; Width = 19 }, @{ Key = 'Machine'; Title = 'PC'; Width = 12 }, @{ Key = 'Role'; Title = 'Role'; Width = 6 },
+            @{ Key = 'Id'; Title = 'Key id'; Width = 10 }, @{ Key = 'Event'; Title = 'Event'; Width = 16 },
+            @{ Key = 'Detail'; Title = 'Detail'; Width = [Math]::Max(10, $script:W - 4 - 19 - 12 - 6 - 10 - 16 - 8) }
+        )
+        Write-Host ''
+        Write-Seg '  [A] all entries   [S] staff activity only   [B] back   (this PC only; log: ' 'DarkGray' -NoNewline
+        Write-Seg $file 'DarkGray'
+        $c = (Read-Choice 'Select').ToUpper()
+        if ($c -eq 'A' -or $c -eq 'S') { $filter = $c } else { return }
+        if (-not (Assert-Permission 'Logs.View')) { return }
+    }
+}
+
+function Export-SignedPolicy {
+    if (-not (Assert-Permission 'Policy.Manage')) { return }
+    Show-Header 'Signed policy for staff'
+    $c = $script:Cfg
+    $set = [ordered]@{}
+    foreach ($p in @($c.Settings.PSObject.Properties)) { if (@('ReportDir', 'JavaDirs') -notcontains $p.Name) { $set[$p.Name] = $p.Value } }
+    $now = Get-UnixNow
+    $payload = [ordered]@{
+        v = 1; serial = $now; issued = $now; Settings = $set
+        Tokens = @($c.Tokens); Strings = @($c.Strings); Hashes = @($c.Hashes); HashDb = @($c.HashDb)
+        JavaRefs = @($c.JavaRefs); JavaSigs = @($c.JavaSigs); Allow = @($c.Allow)
+    }
+    $text = New-SignedText 'POL1' $payload
+    Initialize-PrivateDir $script:OwnerDir
+    $path = Join-Path $script:OwnerDir 'policy.sig'
+    [IO.File]::WriteAllText($path, $text)
+    Write-Audit 'POLICY_EXPORTED' ('serial ' + $now)
+    Write-Status ok ('Signed policy written: ' + $path)
+    Write-Seg '  It carries your allowlist, indicator databases, signatures and scan settings.' 'Gray'
+    if ($script:PolicyUrl) { Write-Seg ('  Upload it to ' + $script:PolicyUrl + '. Staff PCs verify the signature and reject anything not signed by you.') 'Gray' }
+    else { Write-Seg '  No policy URL is configured, so staff use the built-in defaults unless you set $script:PolicyUrl and republish.' 'Yellow' }
+    Wait-Enter
+}
+
+function Invoke-RecoveryBackup {
+    if (-not (Assert-Permission 'Recovery.Manage')) { return }
+    Show-Header 'Create a recovery backup'
+    $blob = $null
+    try {
+        $blob = Unprotect-Bytes ([IO.File]::ReadAllBytes((Get-OwnerKeyPath)))
+        $f = Save-RecoveryFile $blob
+        if ($f) { Write-Audit 'RECOVERY_BACKUP' ''; Write-Status ok ('Recovery file saved: ' + $f); Write-Seg '  Store it offline, apart from the passphrase.' 'Yellow' }
+    } catch { Write-Status bad ('Could not create the backup: ' + $_.Exception.Message) }
+    finally { if ($blob) { [Array]::Clear($blob, 0, $blob.Length) } }
+    Wait-Enter
+}
+
+function Show-OwnerConsole {
+    while ($true) {
+        if (-not (Assert-Permission 'Staff.Manage')) { return }
+        Show-Header 'Owner console'
+        Write-Seg '  [1] Issue a staff access key' 'White'
+        Write-Seg '  [2] List staff keys' 'White'
+        Write-Seg '  [3] Revoke a staff key' 'White'
+        Write-Seg '  [4] Audit log / staff activity' 'White'
+        Write-Seg '  [5] Export signed policy (allowlist + databases) for staff' 'White'
+        Write-Seg '  [6] Release helper (SHA-256 + staff launch command)' 'White'
+        Write-Seg '  [7] Create a recovery backup of the owner key' 'White'
+        Write-Seg '  [8] Rotate the owner key (invalidates ALL staff keys)' 'White'
+        Write-Seg '  [9] Back' 'White'
+        Write-Host ''
+        $c = Read-Choice 'Select (1-9)'
+        switch ($c) {
+            '1' { Invoke-IssueStaffKey }
+            '2' { if (Assert-Permission 'Staff.Manage') { Show-Header 'Staff keys'; Show-StaffKeys (Read-StaffStore); Wait-Enter } }
+            '3' { Invoke-RevokeStaffKey }
+            '4' { Show-AuditLog }
+            '5' { Export-SignedPolicy }
+            '6' { if (Assert-Permission 'Release.Manage') { Show-Header 'Release helper'; Write-ReleaseInfo; Wait-Enter } }
+            '7' { Invoke-RecoveryBackup }
+            '8' { if (Assert-Permission 'Recovery.Manage') { Invoke-OwnerSetup -Rotate } }
+            '9' { return }
+            default { Write-Status warn 'Please enter a number from 1 to 9.'; Start-Sleep -Milliseconds 900 }
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
 # Configuration (settings, allowlist, indicator database)
 # ---------------------------------------------------------------------------
 function New-DefaultStrings {
@@ -645,10 +1535,10 @@ function New-DefaultConfig {
 function Import-Config {
     $def = New-DefaultConfig
     $script:Cfg = $def
-    if (-not (Test-Path -LiteralPath $script:ConfigPath)) { return }
+    $j = $null
+    if ($script:Auth.Role -eq 'OWNER') { $j = Read-OwnerConfig } else { $j = Read-PolicyConfig }
+    if (-not $j) { return }
     try {
-        $raw = Get-Content -LiteralPath $script:ConfigPath -Raw -Encoding UTF8
-        $j = $raw | ConvertFrom-Json
         foreach ($p in @($def.Settings.PSObject.Properties)) {
             if ($j.Settings -and $j.Settings.PSObject.Properties[$p.Name]) {
                 $def.Settings.($p.Name) = $j.Settings.($p.Name)
@@ -663,9 +1553,16 @@ function Import-Config {
 }
 
 function Export-Config {
+    # Single choke point for ALL configuration writes (allowlist, databases, settings). Only a verified owner
+    # session writes. Staff sessions keep changes in memory only, so no menu or internal call can persist them.
+    if ($script:Auth.Role -ne 'OWNER') { return $true }
+    if (-not (Test-OwnerProof)) { Write-Audit 'DENIED' 'Config.Write'; return $false }
     try {
-        if (-not (Test-Path -LiteralPath $script:DataDir)) { New-Item -ItemType Directory -Path $script:DataDir -Force | Out-Null }
-        $script:Cfg | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:ConfigPath -Encoding UTF8
+        Initialize-PrivateDir $script:OwnerDir
+        $json = $script:Cfg | ConvertTo-Json -Depth 6
+        [IO.File]::WriteAllBytes((Join-Path $script:OwnerDir 'config.dat'), (Protect-Bytes ([Text.Encoding]::UTF8.GetBytes($json))))
+        if (Test-Path -LiteralPath $script:ConfigPath) { Remove-Item -LiteralPath $script:ConfigPath -Force -ErrorAction SilentlyContinue }
+        Write-Audit 'CONFIG_SAVED' ''
         return $true
     } catch {
         Write-Log 'ERROR' "Settings could not be saved: $($_.Exception.Message)"
@@ -3177,7 +4074,9 @@ function Show-FindingDetail {
         $n = 0
         foreach ($st in $F.Steps) { $n++; Write-Seg ('  ' + $n + '. ' + (Format-Cut $st ($script:W - 8))) 'Gray' }
         Write-Host ''
-        Write-Seg '  [R] mark reviewed   [A] allowlist hash   [C] copy to clipboard   [B] back' 'Cyan'
+        $menuLine = '  [R] mark reviewed   [A] allowlist hash   [C] copy to clipboard   [B] back'
+        if (-not (Test-Permission 'Allowlist.Manage')) { $menuLine = '  [R] mark reviewed   [C] copy to clipboard   [B] back' }
+        Write-Seg $menuLine 'Cyan'
         $a = (Read-Choice 'Action').ToUpper()
         switch ($a) {
             'R' {
@@ -3186,7 +4085,8 @@ function Show-FindingDetail {
                 Update-Finding $F
             }
             'A' {
-                if (-not $F.Sha256) { Write-Status warn 'This finding has no file hash to allowlist.'; Start-Sleep -Milliseconds 1200 }
+                if (-not (Assert-Permission 'Allowlist.Manage')) { }
+                elseif (-not $F.Sha256) { Write-Status warn 'This finding has no file hash to allowlist.'; Start-Sleep -Milliseconds 1200 }
                 else {
                     $ok = Read-Choice 'Allowlist this exact SHA-256 as legitimate? (Y/N)'
                     if ($ok -match '^[Yy]') {
@@ -3357,14 +4257,30 @@ function Request-AdminTask {
     $res = Join-Path $dir ('task_' + [guid]::NewGuid().ToString('N') + '.json')
     try { if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null } }
     catch { Write-Status warn ('Could not prepare a work folder: ' + $_.Exception.Message); return $false }
+    if (-not (Assert-Permission 'Scan.Run')) { return $false }
+    if ($script:SelfHash) {
+        $nowHash = ''
+        try { $nowHash = (Get-FileHash -LiteralPath $script:SelfPath -Algorithm SHA256).Hash.ToLower() } catch { }
+        if ($nowHash -ne $script:SelfHash) {
+            Write-Audit 'TAMPER' 'script file changed on disk before elevation'
+            Write-Status bad 'The scanner file changed on disk after it started, so the administrator check was refused.'
+            Add-Observation $Title 'Skipped: the scanner file changed on disk after it started.'
+            return $false
+        }
+    }
+    $authFile = Join-Path $dir ('auth_' + [guid]::NewGuid().ToString('N') + '.tok')
+    try { [IO.File]::WriteAllText($authFile, (Get-ChildTicket)) }
+    catch { Write-Status warn ('Could not prepare the authorization for the administrator window: ' + $_.Exception.Message); return $false }
     Write-Status info 'Waiting for the administrator window to finish ...'
     try {
-        $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $script:SelfPath + '"'), '-Task', $Task, '-ResultFile', ('"' + $res + '"'))
+        $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $script:SelfPath + '"'), '-Task', $Task, '-ResultFile', ('"' + $res + '"'), '-AuthFile', ('"' + $authFile + '"'))
     } catch {
         Write-Status warn 'Administrator permission was not given, so this check was skipped. The rest of the scan is not affected.'
         Add-Observation $Title 'Skipped: the Windows administrator prompt was cancelled.'
+        try { Remove-Item -LiteralPath $authFile -Force -ErrorAction SilentlyContinue } catch { }
         return $false
     }
+    try { Remove-Item -LiteralPath $authFile -Force -ErrorAction SilentlyContinue } catch { }
     if (Test-Path -LiteralPath $res) {
         try {
             Import-TaskResults $res
@@ -3382,6 +4298,10 @@ function Request-AdminTask {
 }
 
 function Start-TaskChild {
+    $script:Cfg = New-DefaultConfig
+    Initialize-Console
+    $acc = @(Initialize-Access -AuthFile $AuthFile)
+    if ($acc[$acc.Count - 1] -ne 'ok') { exit 4 }
     Import-Config
     Initialize-Native
     Initialize-Console
@@ -3561,6 +4481,10 @@ function Invoke-AutoBody {
 }
 
 function Start-AutoRun {
+    $script:Cfg = New-DefaultConfig
+    Initialize-Console
+    $acc = @(Initialize-Access)
+    if ($acc[$acc.Count - 1] -ne 'ok') { Wait-Enter 'Press Enter to close'; exit 2 }
     Import-Config
     Initialize-Native
     Initialize-Console
@@ -3588,6 +4512,8 @@ function Start-AutoRun {
 function Invoke-ScanAction {
     param([string]$Title, [scriptblock]$Body)
     if ($script:Busy) { Write-Status warn 'A scan is already running.'; return }
+    if (-not (Assert-Permission 'Scan.Run')) { return }
+    Write-Audit 'SCAN_START' $Title
     $script:Busy = $true
     try {
         Show-Header $Title
@@ -3930,6 +4856,7 @@ function Invoke-JavaSignatureScan { Invoke-JavaJarPass -Mode 'Signature' -Module
 function Add-JavaReference {
     # Staff registers a trusted JAR (downloaded from the official source). Later JARs claiming the same mod id + version are compared to it.
     param([string]$Path)
+    if (-not (Assert-Permission 'Db.Manage')) { return 'Restricted to the owner.' }
     $info = Get-JarInfo $Path
     if (-not $info -or -not $info.HasMeta -or -not $info.ModId) { return 'That file has no readable mod metadata.' }
     $script:Cfg.JavaRefs = @($script:Cfg.JavaRefs) + [pscustomobject]@{ ModId = $info.ModId; Version = $info.Version; Sha256 = $info.Sha256; Size = $info.Size; Classes = @($info.Classes); Entries = @($info.Entries); Source = $Path; Added = (Get-Date).ToString('yyyy-MM-dd') }
@@ -4201,7 +5128,7 @@ function New-ReportObject {
         'A clean result is not proof that no cheat was used.'
     )
     [pscustomobject]@{
-        Tool = 'BEDROCK SS'; Version = $script:Version; IndicatorDatabase = $script:DbVersion; Publisher = $script:Publisher
+        Tool = 'BEDROCK SS'; Version = $script:Version; IndicatorDatabase = $script:DbVersion; Publisher = $script:Publisher; Role = $script:Auth.Role; Operator = $script:Auth.Name; OperatorId = $script:Auth.Id
         Generated = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); Machine = $env:COMPUTERNAME; WindowsUser = $env:USERNAME
         OperatingSystem = $os; RanAsAdministrator = $isAdmin; MinecraftRunning = ($procs.Count -gt 0); MinecraftPackageVersion = (Get-McVersion)
         Summary = [pscustomobject]@{ HighConfidence = $c.High; Suspicious = $c.Suspicious; CleanObservations = $c.Clean
@@ -4212,7 +5139,7 @@ function New-ReportObject {
         Observations = @($script:Observations)
         Errors = @($script:Errors)
         Limitations = $lim
-        Log = @($script:Log | Where-Object { $_.Level -ne 'DEBUG' -or $script:Cfg.Settings.LogLevel -eq 'Verbose' })
+        Log = $(if ($script:Auth.Role -eq 'OWNER') { @($script:Log | Where-Object { $_.Level -ne 'DEBUG' -or $script:Cfg.Settings.LogLevel -eq 'Verbose' }) } else { @() })
     }
 }
 
@@ -4222,7 +5149,7 @@ function ConvertTo-ReportText {
     $bar = ('=' * 78)
     [void]$t.Add($bar); [void]$t.Add(' BEDROCK SS - EVIDENCE REPORT'); [void]$t.Add($bar)
     [void]$t.Add("Tool version : $($R.Version)   Indicator DB: $($R.IndicatorDatabase)   Publisher: $($R.Publisher)")
-    [void]$t.Add("Generated    : $($R.Generated)")
+    [void]$t.Add("Generated    : $($R.Generated)   Operator: $($R.Operator) ($($R.Role))")
     [void]$t.Add("Machine/User : $($R.Machine) / $($R.WindowsUser)   Administrator: $($R.RanAsAdministrator)")
     [void]$t.Add("Windows      : $($R.OperatingSystem)")
     [void]$t.Add("Minecraft    : running=$($R.MinecraftRunning)   package version=$($R.MinecraftPackageVersion)")
@@ -4276,24 +5203,34 @@ function ConvertTo-ReportText {
 }
 
 function Save-Report {
-    $dir = $script:Cfg.Settings.ReportDir
+    if (-not (Assert-Permission 'Report.Current')) { throw 'Saving reports is not permitted.' }
+    $dir = Get-ReportDir
+    if ($script:Auth.Role -eq 'OWNER') { Initialize-PrivateDir $script:OwnerDir } else { Initialize-PrivateDir $script:StaffRepDir }
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $base = Join-Path $dir ('BedrockSS_' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
     $obj = New-ReportObject
     $obj | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ($base + '.json') -Encoding UTF8
     (ConvertTo-ReportText $obj) | Set-Content -LiteralPath ($base + '.txt') -Encoding UTF8
     Write-Log 'INFO' "Report saved: $base"
+    [void]$script:SessionReports.Add(($base + '.json'))
+    Write-Audit 'REPORT_SAVED' (Split-Path -Leaf $base)
     return $base
 }
 
 function Get-ReportFiles {
-    $dir = $script:Cfg.Settings.ReportDir
+    # OWNER: every saved report. STAFF: only the reports saved by THIS session (their current scan).
+    if (-not (Test-Permission 'Reports.History')) {
+        if (-not (Test-Permission 'Report.Current')) { return @() }
+        return @($script:SessionReports | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { Get-Item -LiteralPath $_ } | Sort-Object LastWriteTime -Descending)
+    }
+    $dir = Get-ReportDir
     if (-not (Test-Path -LiteralPath $dir)) { return @() }
     return @(Get-ChildItem -LiteralPath $dir -Filter 'BedrockSS_*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
 }
 
 function Show-ReportList {
     param($Files)
+    if (-not (Assert-Permission 'Reports.History')) { return }
     $rows = @(); $i = 0
     foreach ($f in $Files) {
         $i++
@@ -4309,6 +5246,10 @@ function Show-ReportList {
 
 function Show-ReportViewer {
     param($File)
+    if (-not (Test-Permission 'Reports.History')) {
+        if (-not (Assert-Permission 'Report.Current')) { return }
+        if (@($script:SessionReports) -notcontains $File.FullName) { Write-Audit 'DENIED' 'Reports.History (viewer)'; Write-Status warn 'You can only open the report of your current scan.'; Wait-Enter; return }
+    }
     $txt = [IO.Path]::ChangeExtension($File.FullName, '.txt')
     if (-not (Test-Path -LiteralPath $txt)) { Write-Status warn 'The readable .txt for this report is missing.'; Wait-Enter; return }
     $lines = @(Get-Content -LiteralPath $txt -Encoding UTF8)
@@ -4335,6 +5276,7 @@ function Show-ReportViewer {
 
 function Compare-Reports {
     param($A, $B)
+    if (-not (Assert-Permission 'Reports.History')) { return }
     $ja = Get-Content -LiteralPath $A.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
     $jb = Get-Content -LiteralPath $B.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
     $fa = @($ja.Findings | Where-Object { $_.Class -ne 'CLEAN' })
@@ -4365,8 +5307,9 @@ function Compare-Reports {
 
 function Show-ReportsMenu {
     while ($true) {
+        if (-not (Assert-Permission 'Reports.History')) { return }
         Show-Header 'Evidence Reports'
-        Write-Seg ('  Report folder: ' + $script:Cfg.Settings.ReportDir) 'DarkGray'
+        Write-Seg ('  Report folder: ' + (Get-ReportDir)) 'DarkGray'
         Write-Host ''
         Write-Seg '  [1] View a saved report' 'White'
         Write-Seg '  [2] Compare two saved reports' 'White'
@@ -4416,6 +5359,7 @@ function Show-ReportsMenu {
 function Show-AllowlistMenu {
     $page = 0; $size = 14
     while ($true) {
+        if (-not (Assert-Permission 'Allowlist.Manage')) { return }
         Show-Header 'Allowlist Management'
         $entries = @($script:Cfg.Allow)
         $pages = [Math]::Max(1, [int][Math]::Ceiling($entries.Count / $size))
@@ -4482,6 +5426,7 @@ function Show-AllowlistMenu {
 # ---------------------------------------------------------------------------
 function Show-IndicatorMenu {
     while ($true) {
+        if (-not (Assert-Permission 'Db.Manage')) { return }
         Show-Header 'Known indicator database'
         Write-Seg ("  Database version $($script:DbVersion). Indicators are leads for review, never a verdict on their own.") 'DarkGray'
         Write-Section 'Name indicators'
@@ -4543,11 +5488,12 @@ function Show-IndicatorMenu {
 
 function Show-SettingsMenu {
     while ($true) {
+        if (-not (Assert-Permission 'Settings.Change')) { return }
         Show-Header 'Settings'
         $s = $script:Cfg.Settings
         $onoff = { param($v) if ($v) { 'On' } else { 'Off' } }
         $items = @(
-            @('1', 'Report directory', [string]$s.ReportDir),
+            @('1', 'Report directory', [string](Get-ReportDir)),
             @('2', 'Recent file window (days)', [string]$s.RecentDays),
             @('3', 'File scan depth (folders)', [string]$s.FileDepth),
             @('4', 'ANSI colors', ([string]$s.Ansi + ' (auto/on/off)')),
@@ -4620,6 +5566,7 @@ function Show-Dashboard {
     Write-Rule 'top'
     Write-Row @( @('Minecraft Bedrock   ', 'DarkGray'), @($running, $rc))
     Write-Row @( @('Windows user        ', 'DarkGray'), @($env:USERNAME, 'White'), @('   Administrator: ', 'DarkGray'), @($adm, $ac))
+    Write-Row @( @('Access level        ', 'DarkGray'), @($script:Auth.Role, 'Green'), @('   Signed in as: ', 'DarkGray'), @($script:Auth.Name, 'White'))
     Write-Row @( @('Minecraft version   ', 'DarkGray'), @($ver, 'White'))
     Write-Row @( @('Scan status         ', 'DarkGray'), @('Idle', 'Green'), @('   Last scan: ', 'DarkGray'), @($last, 'White'))
     Write-Row @( @('Inspected           ', 'DarkGray'), @("$($script:SeenFiles.Count) files, $($script:SeenModules.Count) modules", 'White'))
@@ -4649,7 +5596,8 @@ function Show-MainMenu {
         @(14, 'Auto Clicker Scanner', 'Known and unknown auto clickers, macros and scripts'),
         @(15, 'Execution History', 'Programs that ran before, even if deleted'),
         @(16, 'Click Pattern Test', '15 second test of how the player clicks'),
-        @(17, 'Back', 'Return to the simple menu')
+        @(17, 'Owner Console', 'Staff keys, audit log, signed policy, release helper, recovery'),
+        @(18, 'Back', 'Return to the simple menu')
     )
     foreach ($it in $items) {
         Write-Seg ('  [' + ([string]$it[0]).PadLeft(2) + '] ') 'Cyan' -NoNewline
@@ -4661,11 +5609,12 @@ function Show-MainMenu {
 
 function Start-AdvancedMenu {
     while ($true) {
+        if (-not (Assert-Permission 'Advanced.Open')) { return }
         Show-MainMenu
-        $choice = Read-Choice 'Select an option (1-17)'
+        $choice = Read-Choice 'Select an option (1-18)'
         $num = 0
-        if (-not [int]::TryParse($choice, [ref]$num) -or $num -lt 1 -or $num -gt 17) {
-            Write-Status warn 'Invalid selection. Please enter a number from 1 to 17.'
+        if (-not [int]::TryParse($choice, [ref]$num) -or $num -lt 1 -or $num -gt 18) {
+            Write-Status warn 'Invalid selection. Please enter a number from 1 to 18.'
             Start-Sleep -Milliseconds 1000
             continue
         }
@@ -4687,7 +5636,8 @@ function Start-AdvancedMenu {
                 14 { Invoke-ScanAction 'Auto Clicker Scanner' { Invoke-ClickerScan } }
                 15 { Invoke-ScanAction 'Execution History' { Invoke-InjectionStep; Invoke-HistoryScan; Invoke-Correlation } }
                 16 { Invoke-ScanAction 'Click Pattern Test' { Invoke-ClickTest } }
-                17 { return }
+                17 { Show-OwnerConsole }
+                18 { return }
             }
         } catch {
             Write-Status bad ('Unexpected error: ' + $_.Exception.Message)
@@ -4703,6 +5653,7 @@ function Show-SimpleMenu {
     if (@(Get-BedrockProc).Count -gt 0) { Write-Status ok 'Minecraft Bedrock is running.' }
     else { Write-Status warn 'Minecraft Bedrock is not running. Open it and join a world for the best results.' }
     Write-Seg '  Nothing on this PC is changed, deleted or sent anywhere. Reports are saved automatically.' 'DarkGray'
+    Write-Seg ('  Signed in: ' + $script:Auth.Name + '  (' + $script:Auth.Role + ')') 'DarkGray'
     if (-not $script:NativeOk) { Write-Status warn 'Memory checks are unavailable on this PC (the helper code could not be built). Everything else still works.' }
     Write-Host ''
     Write-Seg '  What would you like to do?' 'White'
@@ -4715,7 +5666,7 @@ function Show-SimpleMenu {
         @(5, 'Windows Traces', 'Injectors and clickers that ran, even if deleted (asks permission).'),
         @(6, 'Last Report', 'Shows the report of your latest scan.'),
         @(7, 'Click Test', '15 second test that spots auto-clicking by how it clicks.'),
-        @(8, 'Advanced Menu', 'Single scanners, allowlist and settings.'),
+        @(8, 'Advanced Menu', $(if ($script:Auth.Role -eq 'OWNER') { 'Single scanners, allowlist, settings and owner tools.' } else { 'Owner only.' })),
         @(9, 'Exit', '')
     )
     foreach ($it in $items) {
@@ -4727,6 +5678,10 @@ function Show-SimpleMenu {
 }
 
 function Start-BedrockSS {
+    $script:Cfg = New-DefaultConfig
+    Initialize-Console
+    $acc = @(Initialize-Access)
+    if ($acc[$acc.Count - 1] -ne 'ok') { Wait-Enter 'Press Enter to close'; exit 2 }
     Import-Config
     Initialize-Native
     Initialize-Console
@@ -4758,7 +5713,7 @@ function Start-BedrockSS {
                 8 { Start-AdvancedMenu }
                 9 {
                     Show-Header 'Goodbye'
-                    Write-Status ok ('Closing BEDROCK SS. Reports are in: ' + $script:Cfg.Settings.ReportDir)
+                    Write-Status ok ('Closing BEDROCK SS. Reports are in: ' + (Get-ReportDir))
                     Write-Host ''
                     return
                 }
@@ -4773,6 +5728,8 @@ function Start-BedrockSS {
 }
 
 # ==== ENTRY POINT ====
-if ($Task) { Start-TaskChild }
+if ($OwnerSetup) { Invoke-OwnerSetup }
+elseif ($OwnerRestore) { Invoke-OwnerRestore }
+elseif ($Task) { Start-TaskChild }
 elseif ($Auto) { Start-AutoRun }
 else { Start-BedrockSS }
