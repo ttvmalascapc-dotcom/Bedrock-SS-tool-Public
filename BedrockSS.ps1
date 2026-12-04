@@ -62,15 +62,6 @@ $script:NativeOk     = $false
 $script:UseAnsi      = $false
 $script:W            = 100
 $script:G            = @{}
-$script:HistRecs     = @()
-$script:ProcSnap     = $null
-$script:ModSet       = $null
-$script:ExitCache    = $null
-$script:McSess       = $null
-$script:PfTimes      = @{}
-$script:PfNative     = $false
-$script:ScanTitle      = ''
-$script:ScanStatus     = ''
 
 $script:UserDirs    = @('\Downloads\', '\Temp\', '\Desktop\', '\AppData\', '\Documents\', '\Users\Public\', '\ProgramData\', '\OneDrive\')
 $script:GameDirs    = @('\WindowsApps\Microsoft.Minecraft', '\WindowsApps\Microsoft.GamingServices', '\XboxGames\Minecraft')
@@ -584,7 +575,7 @@ function Register-Inspected {
 #  * STAFF = holds an access key signed by the owner's private key (verified here with the public key).
 #  * Every owner-only action calls Assert-Permission itself. Hiding a menu entry is never the only check.
 # ---------------------------------------------------------------------------
-$script:OwnerPublicKeyB64 = 'RUNTMSAAAACrO+o32pUe/KWo2WeAXCZoadCqIpIKGydX9S6+tX5+2zzXuWTxaEjCvr9sL0hM66Zr1L6BqPNuvD2B7Zl9ctAr'
+$script:OwnerPublicKeyB64 = ''
 # Optional HTTPS locations (same host as this script) for the owner's signed revocation list and signed policy.
 $script:RevocationUrl = ''
 $script:PolicyUrl     = ''
@@ -835,6 +826,7 @@ function Update-RevocationList {
 function Test-StaffLive {
     # Re-checked on every privileged action, so revocation / expiry take effect on the next action.
     if ($script:Auth.Role -ne 'STAFF') { return $false }
+    if ($script:Auth.Id -eq 'standard') { return $true }
     $t = Test-StaffToken $script:Auth.Raw
     if (-not $t.Ok -or $t.Id -ne $script:Auth.Id) { return $false }
     if ($script:Auth.Id -eq 'child') { return $true }
@@ -885,20 +877,12 @@ function Assert-Permission {
 # ---- sign in ----------------------------------------------------------------
 function Initialize-Access {
     param([string]$AuthFile = '')
-    if (-not $script:OwnerPublicKeyB64) {
-        Show-Header 'Access control'
-        Write-Status bad 'Access control is not set up in this copy of BEDROCK SS, so it will not run.'
-        Write-Seg '  The owner must run the one-time setup:  BedrockSS.ps1 -OwnerSetup' 'Gray'
-        return 'unconfigured'
-    }
+    $script:Auth = [pscustomobject]@{ Role = 'STAFF'; Id = 'standard'; Name = 'Standard'; Exp = 0; Raw = '' }
+    if (-not $script:OwnerPublicKeyB64) { return 'ok' }
     try {
         $k = [System.Security.Cryptography.CngKey]::Import([Convert]::FromBase64String($script:OwnerPublicKeyB64), [System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
         $k.Dispose()
-    } catch {
-        Show-Header 'Access control'
-        Write-Status bad 'The owner public key embedded in this script is damaged. Do not use this copy.'
-        return 'badkey'
-    }
+    } catch { return 'ok' }
 
     # 1) OWNER: this Windows account holds the matching private key.
     $key = Unlock-OwnerKey
@@ -907,42 +891,14 @@ function Initialize-Access {
         $script:Auth = [pscustomobject]@{ Role = 'OWNER'; Id = 'owner'; Name = $env:USERNAME; Exp = 0; Raw = '' }
         if (Test-OwnerProof) { Write-Audit 'LOGIN' 'owner'; return 'ok' }
         $script:OwnerKey = $null
-        $script:Auth = [pscustomobject]@{ Role = 'NONE'; Id = ''; Name = ''; Exp = 0; Raw = '' }
+        $script:Auth = [pscustomobject]@{ Role = 'STAFF'; Id = 'standard'; Name = 'Standard'; Exp = 0; Raw = '' }
     }
 
-    # 2) STAFF: an access key signed by the owner.
-    $token = ''
-    if ($AuthFile) {
-        try { if (Test-Path -LiteralPath $AuthFile) { $token = ([IO.File]::ReadAllText($AuthFile)).Trim() } } catch { }
-        try { Remove-Item -LiteralPath $AuthFile -Force -ErrorAction SilentlyContinue } catch { }
-        $t = Test-StaffToken $token
-        if (-not $t.Ok) { Write-Audit 'LOGIN_FAILED' 'child ticket'; return 'denied' }
-        $script:Auth = [pscustomobject]@{ Role = 'STAFF'; Id = $t.Id; Name = $t.Name; Exp = $t.Exp; Raw = $token }
-        return 'ok'
-    }
-
-    Show-Header 'Staff sign in'
-    Write-Seg '  Enter the staff access key the owner gave you. It is not saved on this PC.' 'Gray'
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        Write-Host ''
-        $token = Read-Choice 'Access key'
-        if (-not $token) { continue }
-        $t = Test-StaffToken $token
-        if (-not $t.Ok) { Write-Status warn $t.Why; Write-Audit 'LOGIN_FAILED' ('attempt ' + $attempt); continue }
-        $script:Auth = [pscustomobject]@{ Role = 'STAFF'; Id = $t.Id; Name = $t.Name; Exp = $t.Exp; Raw = $token }
-        if (-not (Test-StaffLive)) {
-            $script:Auth = [pscustomobject]@{ Role = 'NONE'; Id = ''; Name = ''; Exp = 0; Raw = '' }
-            $msg = 'This access key was revoked by the owner.'
-            if ($script:RevocationUrl -and -not $script:RevList) { $msg = 'Could not check whether this key is still valid (no internet and no saved revocation list). Connect to the internet and try again.' }
-            Write-Status bad $msg
-            Write-Audit 'LOGIN_FAILED' ('key ' + $t.Id + ' rejected')
-            return 'denied'
-        }
-        Write-Audit 'LOGIN' ('staff ' + $t.Name)
-        return 'ok'
-    }
-    Write-Status bad 'No valid access key was entered.'
-    return 'denied'
+    # 2) Everyone else is a standard user: no sign-in, scanning and their own current report only.
+    $script:Auth = [pscustomobject]@{ Role = 'STAFF'; Id = 'standard'; Name = 'Standard'; Exp = 0; Raw = '' }
+    if ($AuthFile) { try { Remove-Item -LiteralPath $AuthFile -Force -ErrorAction SilentlyContinue } catch { } }
+    Write-Audit 'START' 'standard user'
+    return 'ok'
 }
 
 function Get-ChildTicket {
@@ -1171,7 +1127,7 @@ function Invoke-OwnerSetup {
     Write-Seg '  Run this ONLY on your own PC, signed in to your own Windows account.' 'Yellow'
     Write-Seg '  It creates your owner key. The private key is protected by Windows (DPAPI) for this account only.' 'Gray'
     Write-Seg '  Staff cannot become owner by running this: they would get a key that does not match the public key in the script.' 'Gray'
-    if ($Rotate) { Write-Status warn 'ROTATING the owner key invalidates ALL staff keys until you publish a script with the new public key.' }
+    if ($Rotate) { Write-Status warn 'ROTATING the owner key means the script must be republished with the new public key before you are owner again.' }
     Write-Host ''
     $phrase = 'I AM THE OWNER'; if ($Rotate) { $phrase = 'ROTATE' }
     $c = Read-Choice ('Type ' + $phrase + ' to continue')
@@ -1179,7 +1135,7 @@ function Invoke-OwnerSetup {
 
     $kp = New-Object System.Security.Cryptography.CngKeyCreationParameters
     $kp.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
-    $key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::ECDsaP256, [NullString]::Value, $kp)
+    $key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::ECDsaP256, $null, $kp)
     $priv = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
     $pub = [Convert]::ToBase64String($key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob))
     $key.Dispose()
@@ -1435,28 +1391,22 @@ function Show-OwnerConsole {
     while ($true) {
         if (-not (Assert-Permission 'Staff.Manage')) { return }
         Show-Header 'Owner console'
-        Write-Seg '  [1] Issue a staff access key' 'White'
-        Write-Seg '  [2] List staff keys' 'White'
-        Write-Seg '  [3] Revoke a staff key' 'White'
-        Write-Seg '  [4] Audit log / staff activity' 'White'
-        Write-Seg '  [5] Export signed policy (allowlist + databases) for staff' 'White'
-        Write-Seg '  [6] Release helper (SHA-256 + staff launch command)' 'White'
-        Write-Seg '  [7] Create a recovery backup of the owner key' 'White'
-        Write-Seg '  [8] Rotate the owner key (invalidates ALL staff keys)' 'White'
-        Write-Seg '  [9] Back' 'White'
+        Write-Seg '  [1] Audit log' 'White'
+        Write-Seg '  [2] Export signed policy (allowlist + databases)' 'White'
+        Write-Seg '  [3] Release helper (SHA-256 + launch command)' 'White'
+        Write-Seg '  [4] Create a recovery backup of the owner key' 'White'
+        Write-Seg '  [5] Rotate the owner key' 'White'
+        Write-Seg '  [6] Back' 'White'
         Write-Host ''
-        $c = Read-Choice 'Select (1-9)'
+        $c = Read-Choice 'Select (1-6)'
         switch ($c) {
-            '1' { Invoke-IssueStaffKey }
-            '2' { if (Assert-Permission 'Staff.Manage') { Show-Header 'Staff keys'; Show-StaffKeys (Read-StaffStore); Wait-Enter } }
-            '3' { Invoke-RevokeStaffKey }
-            '4' { Show-AuditLog }
-            '5' { Export-SignedPolicy }
-            '6' { if (Assert-Permission 'Release.Manage') { Show-Header 'Release helper'; Write-ReleaseInfo; Wait-Enter } }
-            '7' { Invoke-RecoveryBackup }
-            '8' { if (Assert-Permission 'Recovery.Manage') { Invoke-OwnerSetup -Rotate } }
-            '9' { return }
-            default { Write-Status warn 'Please enter a number from 1 to 9.'; Start-Sleep -Milliseconds 900 }
+            '1' { Show-AuditLog }
+            '2' { Export-SignedPolicy }
+            '3' { if (Assert-Permission 'Release.Manage') { Show-Header 'Release helper'; Write-ReleaseInfo; Wait-Enter } }
+            '4' { Invoke-RecoveryBackup }
+            '5' { if (Assert-Permission 'Recovery.Manage') { Invoke-OwnerSetup -Rotate } }
+            '6' { return }
+            default { Write-Status warn 'Please enter a number from 1 to 6.'; Start-Sleep -Milliseconds 900 }
         }
     }
 }
@@ -1757,7 +1707,7 @@ function Write-Section {
 }
 
 function Write-Table {
-    param([object[]]$Rows, [object[]]$Cols, [string]$SubKey = '')
+    param([object[]]$Rows, [object[]]$Cols)
     $rowsArr = @($Rows)
     Write-Seg '  ' 'Gray' -NoNewline
     foreach ($c in $Cols) { Write-Seg ((Format-Cut $c.Title $c.Width).PadRight($c.Width) + '  ') 'DarkGray' -NoNewline }
@@ -1771,21 +1721,12 @@ function Write-Table {
             $val = ''
             if ($r.PSObject.Properties[$c.Key]) { $val = [string]$r.($c.Key) }
             $color = 'Gray'
-            if ($r.PSObject.Properties['RowColor'] -and $r.RowColor) { $color = [string]$r.RowColor }
             if ($c.Color) { $color = & $c.Color $val }
             $txt = $val
             if ($c.PathStyle) { $txt = Format-PathCut $val $c.Width } else { $txt = Format-Cut $val $c.Width }
             Write-Seg ($txt.PadRight($c.Width) + '  ') $color -NoNewline
         }
         Write-Host ''
-        if ($SubKey -and $r.PSObject.Properties[$SubKey]) {
-            $sub = [string]$r.($SubKey)
-            if ($sub) {
-                $subColor = 'Gray'
-                if ($r.PSObject.Properties['SubColor'] -and $r.SubColor) { $subColor = [string]$r.SubColor }
-                Write-Seg ('      ' + $script:G.Info + ' ' + (Format-Cut $sub ($script:W - 12))) $subColor
-            }
-        }
     }
 }
 
@@ -2199,10 +2140,6 @@ function Add-Finding {
     $f = $null
     foreach ($x in $script:Findings) { if ($x.Key -eq $Key) { $f = $x; break } }
     if (-not $f) {
-        if (Test-MicrosoftNoise $Path $Sig $Signer $Indicators) {
-            Add-Observation $Module ('Skipped (valid Microsoft signature, no Minecraft evidence): ' + $Name) $Path
-            return
-        }
         $f = [pscustomobject]@{
             Id = $script:NextId; Key = $Key; Class = 'CLEAN'; Score = 0; Detection = ''; Name = $Name; Path = $Path
             Sha256 = $Sha; Signature = $Sig; Signer = $Signer; Detected = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
@@ -3753,21 +3690,20 @@ function Invoke-ClickTest {
         if ($hold.Count -ge 10) {
             $hs = Get-MeanSd $hold
             [void]$rows.Add([pscustomobject]@{ Metric = 'Button held'; Value = ([Math]::Round($hs[0], 0).ToString() + ' ms +/- ' + [Math]::Round($hs[1], 1).ToString()); Reading = 'how long the button stays down per click' })
+            if ($hs[0] -lt 20 -and $hs[1] -lt 2.5) { [void]$flags.Add('the button is released after almost exactly the same very short time on every click (about ' + [Math]::Round($hs[0], 0) + ' ms)') }
         }
         [void]$rows.Add([pscustomobject]@{ Metric = 'Clicks in Minecraft'; Value = ([string]$inMc + ' of ' + $n); Reading = 'clicks made while a Minecraft window was in front' })
-        $an = Get-ClickAnalysis $iv $hold
-        [void]$rows.Add([pscustomobject]@{ Metric = 'Assessment'; Value = $an.Verdict; Reading = '' })
-        if ($an.Verdict -ne 'Natural') { foreach ($why0 in @($an.Reasons)) { [void]$flags.Add($why0) } }
+        if ($cv -lt 0.08) { [void]$flags.Add('the timing between clicks is unusually even (variation ' + [Math]::Round($cv * 100, 1) + '%)') }
+        if ($share -ge 0.5) { [void]$flags.Add('over half of the clicks are spaced within the same 5 ms window') }
+        if ($cps -ge 18 -or $maxWin -ge 25) { [void]$flags.Add('the speed is above what is normally sustained by hand (' + [Math]::Round($cps, 1) + ' CPS average, ' + $maxWin + ' in the fastest second)') }
         Add-Observation $name ('Click test: ' + $n + ' clicks, ' + [Math]::Round($cps, 1) + ' CPS average, variation ' + [Math]::Round($cv * 100, 1) + '%, ' + $inMc + ' made in a Minecraft window.')
         if ($flags.Count -gt 0) {
             $ind = New-Object System.Collections.ArrayList
-            $lead0 = 'click timing is unusual: '
-            if ($an.Verdict -eq 'Automated') { $lead0 = 'click timing looks automated: ' }
-            [void]$ind.Add((New-Indicator 'ClickPattern' ($lead0 + ($flags -join '; ')) -EKey 'pattern'))
-            if ($an.Verdict -eq 'Automated') { [void]$ind.Add((New-Indicator 'ClickPattern' ('independent timing checks agree (' + $an.Score + ' points)') -EKey 'automation')) }
+            [void]$ind.Add((New-Indicator 'ClickPattern' ('click pattern looks automated: ' + ($flags -join '; ')) -EKey 'pattern'))
             if ($n -gt 0 -and ($inMc / $n) -ge 0.6) { [void]$ind.Add((New-Indicator 'InGameClicks' ($inMc.ToString() + ' of ' + $n + ' clicks were made while a Minecraft window was in front'))) }
             $obs = New-Object System.Collections.ArrayList
             foreach ($r in $rows) { [void]$obs.Add($r.Metric + ': ' + $r.Value) }
+            [void]$obs.Add('A mouse-software macro or a clicker that randomizes its timing can look different from this. This test cannot prove cheating.')
             Add-Finding -Name 'Click pattern test' -Key 'trace|click-test' -Indicators $ind -Observed @($obs) -Sig 'n/a' -Edition 'Bedrock'
         }
     }
@@ -3779,13 +3715,11 @@ function Invoke-ClickTest {
     )
     Write-Host ''
     if ($flags.Count -gt 0) {
-        $hd = 'The click timing is unusual:'
-        if ($an.Verdict -eq 'Automated') { $hd = 'The click timing looks automated:' }
-        Write-Seg ('  ' + $script:G.Warn + ' ' + $hd) 'Yellow'
+        Write-Seg ('  ' + $script:G.Warn + ' The pattern looks automated:') 'Yellow'
         foreach ($f in $flags) { Write-Seg ('    - ' + (Format-Cut $f ($script:W - 8))) 'Yellow' }
-        if ($an.Verdict -eq 'Suspicious') { Write-Seg '  Repeat the test to confirm.' 'Gray' }
+        Write-Seg '  This is a lead, not proof. Repeat the test and compare with what you see on screen.' 'Gray'
     } elseif ($iv.Count -ge 20) {
-        Write-Seg ('  ' + $script:G.Ok + ' The click pattern looks natural.') 'Green'
+        Write-Seg ('  ' + $script:G.Ok + ' The click pattern looks natural. A clean test does not rule out a randomizing clicker.') 'Green'
     }
     Wait-Enter 'Press Enter to continue'
 }
@@ -3958,7 +3892,6 @@ function Invoke-HistoryScan {
     if (-not $isAdmin) { Add-Coverage 'Execution history (ShimCache, BAM, Prefetch, Security log)' 'incomplete' 'needs administrator permission' }
     $recs = @(Get-HistoryRecords -Days $days -IncludeUser (-not $AdminOnly) -IncludeAdmin $isAdmin)
     $script:Mod.Total = $recs.Count + 1
-    Merge-HistRecs $recs
 
     if (Step-ScanModule 'Windows logging state') { Stop-ScanModule; return }
     # 1) Was the history switched off or wiped?
@@ -4053,822 +3986,6 @@ function Invoke-HistoryScan {
     Stop-ScanModule
 }
 
-# ---------------------------------------------------------------------------
-# Run time, close time and Minecraft launch timeline.
-# Read-only: it only reads what Windows already recorded (UserAssist, BAM, Prefetch, the process list and,
-# when auditing is on, the Security log). Anything Windows did not record is shown as "not recorded".
-# ---------------------------------------------------------------------------
-function Format-When {
-    param($T, [string]$Fmt = 'yyyy-MM-dd HH:mm:ss')
-    if ($null -eq $T) { return '-' }
-    try {
-        $d = [datetime]$T
-        if ($d.Year -lt 2000) { return '-' }
-        return $d.ToString($Fmt)
-    } catch { return '-' }
-}
-
-function Format-Span {
-    param([TimeSpan]$Span)
-    $s = [Math]::Abs($Span.TotalSeconds)
-    if ($s -lt 90) { return ([string][int]$s) + 's' }
-    if ($s -lt 5400) { return ([string][int][Math]::Round($s / 60)) + 'm' }
-    if ($s -lt 172800) { return ([string][int][Math]::Floor($s / 3600)) + 'h ' + ([string][int][Math]::Floor(($s % 3600) / 60)) + 'm' }
-    return ([string][int][Math]::Floor($s / 86400)) + 'd ' + ([string][int][Math]::Floor(($s % 86400) / 3600)) + 'h'
-}
-
-function ConvertTo-Stamp {
-    param($T)
-    if ($null -eq $T) { return '' }
-    try {
-        $d = [datetime]$T
-        if ($d.Year -lt 2000) { return '' }
-        return $d.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
-    } catch { return '' }
-}
-
-function ConvertFrom-Stamp {
-    param($V)
-    if ($null -eq $V) { return $null }
-    if ($V -is [datetime]) { return $V }
-    $s = [string]$V
-    if (-not $s) { return $null }
-    $d = [datetime]::MinValue
-    if ([datetime]::TryParseExact($s, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d)) { return $d }
-    return $null
-}
-
-function Merge-HistRecs {
-    param($New)
-    $map = @{}
-    foreach ($h in @($script:HistRecs)) { $map[([string]$h.Raw).ToLower()] = $h }
-    foreach ($n in @($New)) {
-        if ($null -eq $n) { continue }
-        $k = ([string]$n.Raw).ToLower()
-        if (-not $k) { continue }
-        if ($map.ContainsKey($k)) {
-            $o = $map[$k]
-            if ($n.Time -gt $o.Time) { $o.Time = $n.Time }
-            foreach ($s in @($n.Sources)) { if (@($o.Sources) -notcontains $s) { $o.Sources = @($o.Sources) + $s } }
-            if (-not $o.Exists -and $n.Exists) { $o.Exists = $true; $o.Path = $n.Path }
-        } else { $map[$k] = $n }
-    }
-    $script:HistRecs = @($map.Values)
-}
-
-function Initialize-HistRecs {
-    if (@($script:HistRecs).Count -gt 0) { return }
-    try {
-        $days = 30
-        try { $days = [int]$script:Cfg.Settings.HistoryDays } catch { }
-        if ($days -lt 1) { $days = 30 }
-        Merge-HistRecs @(Get-HistoryRecords -Days $days -IncludeUser $true -IncludeAdmin (Test-IsAdmin))
-    } catch { Add-ScanError 'Run timeline' 'history' $_.Exception.Message }
-}
-
-function Get-ProcSnapshot {
-    if ($null -ne $script:ProcSnap) { return @($script:ProcSnap) }
-    $list = New-Object System.Collections.ArrayList
-    try {
-        foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction Stop)) {
-            $st = $null
-            try { if ($p.CreationDate) { $st = [datetime]$p.CreationDate } } catch { }
-            [void]$list.Add([pscustomobject]@{ Id = [int]$p.ProcessId; Name = [string]$p.Name; Path = [string]$p.ExecutablePath; Cmd = [string]$p.CommandLine; Start = $st })
-        }
-    } catch { Add-ScanError 'Run timeline' 'process list' $_.Exception.Message }
-    $script:ProcSnap = @($list)
-    return @($script:ProcSnap)
-}
-
-function Test-IsMcProc {
-    param($P)
-    if ($P.Name -ieq 'Minecraft.Windows.exe') { return $true }
-    if (($P.Name -ieq 'javaw.exe' -or $P.Name -ieq 'java.exe') -and ([string]$P.Cmd -match '(?i)net\.minecraft|minecraft|fabric|forge|cpw\.mods|lunar|badlion|--gameDir')) { return $true }
-    return $false
-}
-
-function Get-McModuleSet {
-    if ($null -ne $script:ModSet) { return $script:ModSet }
-    $set = @{}
-    foreach ($p in @(Get-ProcSnapshot)) {
-        if (-not (Test-IsMcProc $p)) { continue }
-        try {
-            foreach ($m in @((Get-Process -Id $p.Id -ErrorAction Stop).Modules)) {
-                try { $set[([string]$m.FileName).ToLower()] = $true } catch { }
-            }
-        } catch { }
-    }
-    $script:ModSet = $set
-    return $set
-}
-
-function Get-ExitEvents {
-    # Process-exit records (Security event 4689). Windows only writes these when "Audit process termination" is on.
-    if ($null -ne $script:ExitCache) { return $script:ExitCache }
-    $c = [pscustomobject]@{ Events = @(); Note = '' }
-    if (-not (Test-IsAdmin)) {
-        $c.Note = 'close times need administrator rights'
-        $script:ExitCache = $c
-        return $c
-    }
-    try {
-        $days = 30
-        try { $days = [int]$script:Cfg.Settings.HistoryDays } catch { }
-        if ($days -lt 1) { $days = 30 }
-        $evs = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4689; StartTime = (Get-Date).AddDays(-$days) } -MaxEvents 6000 -ErrorAction Stop)
-        $out = New-Object System.Collections.ArrayList
-        foreach ($e in $evs) {
-            try { [void]$out.Add([pscustomobject]@{ Time = $e.TimeCreated; Proc = [string]$e.Properties[6].Value }) } catch { }
-        }
-        $c.Events = @($out | Sort-Object Time)
-    } catch {
-        if ($_.Exception.Message -match '(?i)no events') { $c.Note = 'Windows is not auditing process exits, so close times are not recorded' }
-        else { $c.Note = 'close times could not be read from the Security log' }
-    }
-    $script:ExitCache = $c
-    return $c
-}
-
-function Find-ExitTime {
-    param([string]$Match, $After)
-    if (-not $Match -or $null -eq $After) { return $null }
-    $c = Get-ExitEvents
-    $full = $Match.Contains('\')
-    foreach ($e in @($c.Events)) {
-        if ($e.Time -lt $After) { continue }
-        $pn = [string]$e.Proc
-        if ($full) {
-            if ($pn.Equals($Match, [StringComparison]::OrdinalIgnoreCase)) { return $e.Time }
-        } else {
-            $lf = ''
-            try { $lf = [IO.Path]::GetFileName($pn) } catch { }
-            if ($lf -and $lf.Equals($Match, [StringComparison]::OrdinalIgnoreCase)) { return $e.Time }
-        }
-    }
-    return $null
-}
-
-function Initialize-PrefetchNative {
-    if ($script:PfNative) { return $true }
-    try {
-        if (-not ('BssPf' -as [type])) {
-            $pfSrc = @'
-using System;
-using System.Runtime.InteropServices;
-public static class BssPf {
-    [DllImport("ntdll.dll")] static extern uint RtlGetCompressionWorkSpaceSize(ushort format, out uint workSpace, out uint fragWorkSpace);
-    [DllImport("ntdll.dll")] static extern uint RtlDecompressBufferEx(ushort format, byte[] outBuf, uint outSize, byte[] inBuf, uint inSize, out uint finalSize, byte[] workSpace);
-    public static byte[] Unpack(byte[] data) {
-        if (data.Length < 8 || data[0] != 0x4D || data[1] != 0x41 || data[2] != 0x4D) return data;
-        uint outSize = BitConverter.ToUInt32(data, 4);
-        if (outSize < 256 || outSize > 20000000) return null;
-        byte[] comp = new byte[data.Length - 8];
-        Buffer.BlockCopy(data, 8, comp, 0, comp.Length);
-        uint ws, frag;
-        if (RtlGetCompressionWorkSpaceSize(4, out ws, out frag) != 0) return null;
-        byte[] work = new byte[frag];
-        byte[] outBuf = new byte[outSize];
-        uint fin;
-        if (RtlDecompressBufferEx(4, outBuf, outSize, comp, (uint)comp.Length, out fin, work) != 0) return null;
-        return outBuf;
-    }
-}
-'@
-            Add-Type -TypeDefinition $pfSrc -Language CSharp -ErrorAction Stop
-        }
-        $script:PfNative = $true
-    } catch { $script:PfNative = $false }
-    return $script:PfNative
-}
-
-function Read-PrefetchRuns {
-    # Reads the (up to 8) last-run times stored inside one Prefetch file. Anything that does not look right is discarded.
-    param($File)
-    try {
-        if (-not (Initialize-PrefetchNative)) { return @() }
-        $raw = [IO.File]::ReadAllBytes($File.FullName)
-        $d = [BssPf]::Unpack($raw)
-        if ($null -eq $d -or $d.Length -lt 200) { return @() }
-        if ([System.Text.Encoding]::ASCII.GetString($d, 4, 4) -ne 'SCCA') { return @() }
-        $ver = [int][BitConverter]::ToUInt32($d, 0)
-        $n = 0
-        if ($ver -eq 23) { $n = 1 } elseif ($ver -eq 26 -or $ver -eq 30 -or $ver -eq 31) { $n = 8 } else { return @() }
-        $now = Get-Date
-        $times = New-Object System.Collections.ArrayList
-        for ($i = 0; $i -lt $n; $i++) {
-            $off = 128 + (8 * $i)
-            if (($off + 8) -gt $d.Length) { break }
-            try {
-                $ft = [BitConverter]::ToInt64($d, $off)
-                if ($ft -le 0) { continue }
-                $t = [DateTime]::FromFileTimeUtc($ft).ToLocalTime()
-                if ($t.Year -lt 2012 -or $t -gt $now.AddDays(2)) { continue }
-                [void]$times.Add($t)
-            } catch { }
-        }
-        if ($times.Count -eq 0) { return @() }
-        $newest = @($times | Sort-Object -Descending)[0]
-        if ([Math]::Abs(($newest - $File.LastWriteTime).TotalDays) -gt 1.5) { return @() }
-        return @($times)
-    } catch { return @() }
-}
-
-function Get-PrefetchTimes {
-    param([string]$Pattern)
-    if ($script:PfTimes.ContainsKey($Pattern)) { return @($script:PfTimes[$Pattern]) }
-    $out = New-Object System.Collections.ArrayList
-    if (-not (Test-IsAdmin)) { return @() }
-    try {
-        foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $env:SystemRoot 'Prefetch') -Filter $Pattern -ErrorAction Stop)) {
-            foreach ($t in @(Read-PrefetchRuns $f)) { [void]$out.Add($t) }
-        }
-    } catch { }
-    $res = @($out | Sort-Object -Descending)
-    $script:PfTimes[$Pattern] = $res
-    return $res
-}
-
-function Get-McSessions {
-    if ($null -ne $script:McSess) { return @($script:McSess) }
-    Initialize-HistRecs
-    $out = New-Object System.Collections.ArrayList
-    $procs = @(Get-ProcSnapshot)
-    $defs = @(
-        @{ Edition = 'Bedrock'; Label = 'Bedrock Edition (Minecraft.Windows.exe)'; Leaf = 'Minecraft.Windows.exe'; Pf = 'MINECRAFT.WINDOWS.EXE-*.pf'; Hist = @('minecraft.windows.exe', 'microsoft.minecraftuwp_8wekyb3d8bbwe!app') },
-        @{ Edition = 'Java'; Label = 'Java Edition (javaw.exe)'; Leaf = 'javaw.exe'; Pf = 'JAVAW.EXE-*.pf'; Hist = @('javaw.exe', 'minecraftlauncher.exe', 'minecraft.exe') }
-    )
-    foreach ($d in $defs) {
-        try {
-            $live = @()
-            foreach ($p in $procs) {
-                if ($d.Edition -eq 'Bedrock') { if ($p.Name -ieq 'Minecraft.Windows.exe') { $live += $p } }
-                elseif (($p.Name -ieq 'javaw.exe' -or $p.Name -ieq 'java.exe') -and (Test-IsMcProc $p)) { $live += $p }
-            }
-            $cands = New-Object System.Collections.ArrayList
-            $cur = $null; $curPid = 0
-            $withStart = @($live | Where-Object { $_.Start } | Sort-Object Start -Descending)
-            if ($withStart.Count -gt 0) {
-                $cur = $withStart[0].Start
-                $curPid = [int]$withStart[0].Id
-                [void]$cands.Add([pscustomobject]@{ Time = $cur; Src = 'process start'; Rank = 0 })
-            } elseif ($live.Count -gt 0) { $curPid = [int]$live[0].Id }
-            $pfTimes = @(Get-PrefetchTimes $d.Pf)
-            foreach ($t in $pfTimes) { [void]$cands.Add([pscustomobject]@{ Time = [datetime]$t; Src = 'Prefetch'; Rank = 1 }) }
-            if ($pfTimes.Count -eq 0) {
-                $ht = $null; $hs = ''
-                foreach ($h in @($script:HistRecs)) {
-                    $raw = ([string]$h.Raw).ToLower()
-                    $lf = ''
-                    try { $lf = [IO.Path]::GetFileName($raw) } catch { }
-                    if (-not ($d.Hist -contains $raw -or ($lf -and $d.Hist -contains $lf))) { continue }
-                    if ($h.Time -gt [datetime]::MinValue -and ($null -eq $ht -or $h.Time -gt $ht)) { $ht = $h.Time; $hs = (@($h.Sources) -join '/') }
-                }
-                if ($null -ne $ht) { [void]$cands.Add([pscustomobject]@{ Time = $ht; Src = $hs; Rank = 2 }) }
-            }
-            $kept = New-Object System.Collections.ArrayList
-            foreach ($c in @($cands | Sort-Object Rank, @{ Expression = { $_.Time }; Descending = $true })) {
-                $dup = $false
-                foreach ($k in $kept) { if ([Math]::Abs(($k.Time - $c.Time).TotalSeconds) -lt 180) { $dup = $true; break } }
-                if (-not $dup) { [void]$kept.Add($c) }
-            }
-            $sorted = @($kept | Sort-Object Time -Descending)
-            $last = $null; $before = $null
-            if ($null -ne $cur) {
-                $older = @($sorted | Where-Object { $_.Time -lt $cur.AddSeconds(-180) })
-                if ($older.Count -gt 0) { $last = $older[0] }
-                if ($older.Count -gt 1) { $before = $older[1] }
-            } else {
-                if ($sorted.Count -gt 0) { $last = $sorted[0] }
-                if ($sorted.Count -gt 1) { $before = $sorted[1] }
-            }
-            $lastClosed = $null
-            $why = ''
-            if ($null -ne $last) {
-                $lastClosed = Find-ExitTime $d.Leaf $last.Time.AddSeconds(-60)
-                if ($null -eq $lastClosed) {
-                    $ec = Get-ExitEvents
-                    if ($ec.Note) { $why = [string]$ec.Note } elseif (@($ec.Events).Count -eq 0) { $why = 'Windows is not auditing process exits, so close times are not recorded' } else { $why = 'no exit record found for that launch' }
-                }
-            }
-            $note = ''
-            if ($pfTimes.Count -eq 0 -and -not (Test-IsAdmin)) { $note = 'Earlier launches come from Prefetch, which needs administrator rights (run the Windows Traces check).' }
-            elseif ($pfTimes.Count -eq 0) { $note = 'Prefetch has no readable entry for this program, so earlier launches are not available.' }
-            [void]$out.Add([pscustomobject]@{
-                Edition = $d.Edition; Label = $d.Label; Running = ($live.Count -gt 0); Current = $cur; ProcId = $curPid
-                Last = $(if ($null -ne $last) { $last.Time } else { $null }); LastSrc = $(if ($null -ne $last) { $last.Src } else { '' })
-                LastClosed = $lastClosed; Before = $(if ($null -ne $before) { $before.Time } else { $null }); BeforeSrc = $(if ($null -ne $before) { $before.Src } else { '' })
-                Why = $why; Note = $note
-            })
-        } catch { Add-ScanError 'Run timeline' $d.Edition $_.Exception.Message }
-    }
-    $script:McSess = @($out)
-    return @($script:McSess)
-}
-
-function Get-McReference {
-    # The Minecraft launch that findings are compared against: the current one if Minecraft is running, else the last one.
-    $best = $null
-    foreach ($s in @(Get-McSessions)) {
-        if ($s.Running -and $s.Current) {
-            if ($null -eq $best -or $s.Current -gt $best.Time) { $best = [pscustomobject]@{ Time = $s.Current; Label = 'current MC launch' } }
-        }
-    }
-    if ($null -ne $best) { return $best }
-    foreach ($s in @(Get-McSessions)) {
-        if ($s.Last) {
-            if ($null -eq $best -or $s.Last -gt $best.Time) { $best = [pscustomobject]@{ Time = $s.Last; Label = 'last MC launch' } }
-        }
-    }
-    return $best
-}
-
-function Get-FindingRunInfo {
-    # Execution times come only from execution evidence (UserAssist, BAM, Prefetch, process start). File times are never used.
-    param($F)
-    $r = [pscustomobject]@{
-        LastRun = $null; Sources = ''; State = 'Unknown'; Started = $null; ClosedAt = $null; ProcId = 0; Why = ''; Rel = ''
-        LastRunText = ''; StateText = ''; ClosedText = ''; Summary = ''; Color = 'Gray'
-    }
-    try {
-        $path = [string]$F.Path
-        $leaf = ''
-        if ($path) { try { $leaf = [IO.Path]::GetFileName($path) } catch { } }
-        if (-not $leaf) { $leaf = [string]$F.Name }
-        $ext = ''
-        try { $ext = [IO.Path]::GetExtension($leaf).ToLower() } catch { }
-        Initialize-HistRecs
-
-        $best = $null; $srcs = @()
-        foreach ($h in @($script:HistRecs)) {
-            $hp = [string]$h.Path; $hr = [string]$h.Raw
-            $same = $false
-            if ($path) {
-                if ($hp -and $hp.Equals($path, [StringComparison]::OrdinalIgnoreCase)) { $same = $true }
-                elseif ($hr -and $hr.Equals($path, [StringComparison]::OrdinalIgnoreCase)) { $same = $true }
-            } elseif ($leaf) {
-                $hl = ''
-                try { $hl = [IO.Path]::GetFileName($hr) } catch { }
-                if ($hl -and $hl.Equals($leaf, [StringComparison]::OrdinalIgnoreCase)) { $same = $true }
-            }
-            if (-not $same) { continue }
-            if ($h.Time -gt [datetime]::MinValue -and ($null -eq $best -or $h.Time -gt $best)) { $best = $h.Time; $srcs = @($h.Sources) }
-        }
-        if ($null -eq $best) {
-            foreach ($o in @($F.Observed)) {
-                if ([string]$o -match '^Last recorded:\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})') {
-                    $dd = ConvertFrom-Stamp $Matches[1]
-                    if ($null -ne $dd) { $best = $dd; $srcs = @('Windows history') }
-                    break
-                }
-            }
-        }
-
-        if ($ext -eq '.dll') {
-            $mcLive = @(Get-ProcSnapshot | Where-Object { Test-IsMcProc $_ })
-            if ($mcLive.Count -eq 0) { $r.State = 'McClosed' }
-            else {
-                $set = Get-McModuleSet
-                if ($path -and $set.ContainsKey($path.ToLower())) { $r.State = 'Loaded' } else { $r.State = 'NotLoaded' }
-            }
-        } else {
-            $live = @()
-            $byPath = $false
-            foreach ($p in @(Get-ProcSnapshot)) {
-                if ($path -and $p.Path -and $p.Path.Equals($path, [StringComparison]::OrdinalIgnoreCase)) { $live += $p; $byPath = $true }
-            }
-            if ($live.Count -eq 0 -and $leaf -and (-not $path -or -not (Test-Path -LiteralPath $path))) {
-                foreach ($p in @(Get-ProcSnapshot)) { if ($p.Name.Equals($leaf, [StringComparison]::OrdinalIgnoreCase)) { $live += $p } }
-            }
-            if ($live.Count -gt 0) {
-                $r.State = 'Running'
-                $first = @($live | Where-Object { $_.Start } | Sort-Object Start)
-                if ($first.Count -gt 0) { $r.Started = $first[0].Start }
-                $r.ProcId = [int]$live[0].Id
-                if (-not $byPath) { $r.Why = 'same file name, path not confirmed' }
-            } elseif ($null -ne $best) { $r.State = 'Closed' }
-        }
-
-        $r.Sources = (@($srcs) -join '/')
-        if ($r.State -eq 'Running' -and $null -ne $r.Started) { $r.LastRun = $r.Started } else { $r.LastRun = $best }
-
-        if ($r.State -eq 'Closed') {
-            $m = $path; if (-not $m) { $m = $leaf }
-            $r.ClosedAt = Find-ExitTime $m ($best.AddSeconds(-60))
-            if ($null -eq $r.ClosedAt) {
-                $ec = Get-ExitEvents
-                if ($ec.Note) { $r.Why = [string]$ec.Note }
-                elseif (@($ec.Events).Count -eq 0) { $r.Why = 'Windows is not auditing process exits, so close times are not recorded' }
-                else { $r.Why = 'no exit record found for this run' }
-            }
-        }
-
-        $ref = Get-McReference
-        if ($null -ne $ref -and $null -ne $r.LastRun) {
-            $delta = $r.LastRun - $ref.Time
-            if ([Math]::Abs($delta.TotalSeconds) -lt 60) { $r.Rel = 'about the same time as the ' + $ref.Label }
-            elseif ($delta.TotalSeconds -lt 0) { $r.Rel = (Format-Span $delta) + ' before the ' + $ref.Label }
-            else { $r.Rel = (Format-Span $delta) + ' after the ' + $ref.Label }
-        }
-
-        # Only what is known is written. Nothing is printed for missing information.
-        $parts = New-Object System.Collections.ArrayList
-        if ($null -ne $r.LastRun) {
-            $r.LastRunText = (Format-When $r.LastRun)
-            if ($r.State -eq 'Running') { $r.LastRunText += ' (process start)' } elseif ($r.Sources) { $r.LastRunText += ' (' + $r.Sources + ')' }
-        }
-        switch ($r.State) {
-            'Running' {
-                $r.StateText = 'Running now (PID ' + $r.ProcId + ')'
-                $r.Color = 'Cyan'
-                if ($null -ne $r.Started) { [void]$parts.Add('Running since ' + (Format-RunStamp $r.Started)) } else { [void]$parts.Add('Running now') }
-            }
-            'Closed' {
-                if ($null -ne $r.LastRun) { [void]$parts.Add('Ran ' + (Format-RunStamp $r.LastRun)) }
-                if ($null -ne $r.ClosedAt) {
-                    $ran = ''
-                    if ($null -ne $r.LastRun) { $ran = ' (about ' + (Format-Span ($r.ClosedAt - $r.LastRun)) + ')' }
-                    $r.ClosedText = (Format-When $r.ClosedAt) + $ran
-                    [void]$parts.Add('closed ' + (Format-RunStamp $r.ClosedAt) + $ran)
-                }
-            }
-            'Loaded' { $r.StateText = 'Loaded in the running Minecraft'; $r.Color = 'Cyan'; [void]$parts.Add('Loaded in the running Minecraft') }
-            default { }
-        }
-        if ($r.Rel -and $parts.Count -gt 0) { [void]$parts.Add($r.Rel) }
-        $r.Summary = ($parts -join ', ')
-        if ($r.Rel -and $parts.Count -gt 1) { $r.Summary = (($parts | Select-Object -First ($parts.Count - 1)) -join ', ') + '  |  ' + $r.Rel }
-    } catch { }
-    return $r
-}
-
-function Write-McSessionPanel {
-    $sess = @()
-    try { $sess = @(Get-McSessions) } catch { Add-ScanError 'Run timeline' 'sessions' $_.Exception.Message }
-    $live = @($sess | Where-Object { $_.Running -or $_.Last })
-    if ($live.Count -eq 0) { return }
-    Write-Section 'Minecraft launches'
-    foreach ($s in $live) {
-        Write-Seg ('  ' + $s.Label) 'White'
-        if ($s.Running) {
-            $cur = (Format-When $s.Current)
-            if ($s.Current) { $cur += '   running for ' + (Format-Span ((Get-Date) - $s.Current)) }
-            Write-Seg ('    ' + 'Current launch'.PadRight(20)) 'DarkGray' -NoNewline
-            Write-Seg $cur 'Cyan'
-        }
-        if ($s.Last) {
-            Write-Seg ('    ' + 'Last launch'.PadRight(20)) 'DarkGray' -NoNewline
-            Write-Seg (Format-When $s.Last) 'White'
-            if ($s.LastClosed) {
-                Write-Seg ('    ' + 'Last session closed'.PadRight(20)) 'DarkGray' -NoNewline
-                Write-Seg (Format-When $s.LastClosed) 'White'
-            }
-        }
-        if ($s.Before) {
-            Write-Seg ('    ' + 'Launch before that'.PadRight(20)) 'DarkGray' -NoNewline
-            Write-Seg (Format-When $s.Before) 'Gray'
-        }
-    }
-}
-
-function Get-McTimelineForReport {
-    $o = New-Object System.Collections.ArrayList
-    try {
-        foreach ($s in @(Get-McSessions)) {
-            if (-not $s.Running -and -not $s.Last) { continue }
-            [void]$o.Add([pscustomobject]@{
-                Edition = [string]$s.Label; Running = [bool]$s.Running; CurrentLaunch = (ConvertTo-Stamp $s.Current); ProcessId = $s.ProcId
-                LastLaunch = (ConvertTo-Stamp $s.Last); LastLaunchSource = [string]$s.LastSrc; LastSessionClosed = (ConvertTo-Stamp $s.LastClosed)
-                LaunchBefore = (ConvertTo-Stamp $s.Before); LaunchBeforeSource = [string]$s.BeforeSrc; Note = ([string]$s.Why + ' ' + [string]$s.Note).Trim()
-            })
-        }
-    } catch { }
-    return @($o)
-}
-
-function New-TimelineExport {
-    # Used by the short administrator window: hands the admin-only timing data back to the main window.
-    $hist = @($script:HistRecs | Where-Object { $_.Time -gt [datetime]::MinValue } | ForEach-Object {
-        [pscustomobject]@{ Raw = [string]$_.Raw; Path = [string]$_.Path; Exists = [bool]$_.Exists; Time = (ConvertTo-Stamp $_.Time); Sources = @($_.Sources | ForEach-Object { [string]$_ }) }
-    })
-    $pfB = @(Get-PrefetchTimes 'MINECRAFT.WINDOWS.EXE-*.pf' | ForEach-Object { ConvertTo-Stamp $_ })
-    $pfJ = @(Get-PrefetchTimes 'JAVAW.EXE-*.pf' | ForEach-Object { ConvertTo-Stamp $_ })
-    $ec = Get-ExitEvents
-    $ex = @($ec.Events | Where-Object { ([string]$_.Proc) -notmatch '(?i)^[a-z]:\\windows\\' } | Select-Object -First 3000 | ForEach-Object {
-        [pscustomobject]@{ Time = (ConvertTo-Stamp $_.Time); Proc = [string]$_.Proc }
-    })
-    return [pscustomobject]@{ Hist = $hist; PfBedrock = $pfB; PfJava = $pfJ; Exits = $ex; ExitNote = [string]$ec.Note }
-}
-
-function Import-TimelineData {
-    param($Tl)
-    if (-not $Tl) { return }
-    try {
-        $new = New-Object System.Collections.ArrayList
-        foreach ($h in @($Tl.Hist)) {
-            if ($null -eq $h) { continue }
-            $t = ConvertFrom-Stamp $h.Time
-            if ($null -eq $t) { continue }
-            [void]$new.Add([pscustomobject]@{ Raw = [string]$h.Raw; Path = [string]$h.Path; Exists = [bool]$h.Exists; Known = $true; Sources = @($h.Sources | ForEach-Object { [string]$_ }); Time = $t })
-        }
-        Merge-HistRecs @($new)
-        foreach ($pair in @(@('MINECRAFT.WINDOWS.EXE-*.pf', $Tl.PfBedrock), @('JAVAW.EXE-*.pf', $Tl.PfJava))) {
-            $list = New-Object System.Collections.ArrayList
-            foreach ($s in @($pair[1])) {
-                $d = ConvertFrom-Stamp $s
-                if ($null -ne $d) { [void]$list.Add($d) }
-            }
-            if ($list.Count -gt 0) { $script:PfTimes[[string]$pair[0]] = @($list | Sort-Object -Descending) }
-        }
-        $evs = New-Object System.Collections.ArrayList
-        foreach ($e in @($Tl.Exits)) {
-            if ($null -eq $e) { continue }
-            $d = ConvertFrom-Stamp $e.Time
-            if ($null -ne $d) { [void]$evs.Add([pscustomobject]@{ Time = $d; Proc = [string]$e.Proc }) }
-        }
-        if ($evs.Count -gt 0 -or $Tl.ExitNote) {
-            $script:ExitCache = [pscustomobject]@{ Events = @($evs | Sort-Object Time); Note = [string]$Tl.ExitNote }
-        }
-        $script:McSess = $null
-    } catch { Add-ScanError 'Run timeline' 'import' $_.Exception.Message }
-}
-
-# ---------------------------------------------------------------------------
-# Run times, copy-path helpers, scan-issue summary, last reports, click analysis, DLL noise gate
-# ---------------------------------------------------------------------------
-function Format-RunStamp {
-    param($T)
-    if ($null -eq $T) { return '' }
-    try {
-        $d = [datetime]$T
-        if ($d.Year -lt 2000) { return '' }
-        if ($d.Date -eq (Get-Date).Date) { return $d.ToString('HH:mm:ss') }
-        $fmt = 'MMM d, HH:mm:ss'
-        if ($d.Year -ne (Get-Date).Year) { $fmt = 'MMM d yyyy, HH:mm:ss' }
-        return $d.ToString($fmt, [Globalization.CultureInfo]::InvariantCulture)
-    } catch { return '' }
-}
-
-function Copy-PathToClipboard {
-    param([string]$Path)
-    if (-not $Path) { Write-Status warn 'There is no file path to copy.'; Start-Sleep -Milliseconds 900; return $false }
-    try {
-        Set-Clipboard -Value $Path -ErrorAction Stop
-        Write-Status ok 'Path copied.'
-        Start-Sleep -Milliseconds 800
-        return $true
-    } catch {
-        Write-Status warn 'The clipboard is not available in this session.'
-        Start-Sleep -Milliseconds 1000
-        return $false
-    }
-}
-
-function Select-PathToCopy {
-    param($Items)
-    $list = @($Items | Where-Object { $_ -and $_.Path })
-    if ($list.Count -eq 0) { Write-Status warn 'There are no file paths on this screen.'; Start-Sleep -Milliseconds 900; return }
-    Write-Host ''
-    $i = 0
-    foreach ($it in @($list | Select-Object -First 30)) {
-        $i++
-        Write-Seg ('  [' + ([string]$i).PadLeft(2) + '] ') 'Cyan' -NoNewline
-        Write-Seg ((Format-Cut ([string]$it.Label) 26).PadRight(28)) 'White' -NoNewline
-        Write-Seg (Format-PathCut ([string]$it.Path) ($script:W - 40)) 'DarkGray'
-    }
-    $n = Read-Choice 'Number to copy (Enter to cancel)'
-    $idx = 0
-    if ([int]::TryParse($n, [ref]$idx) -and $idx -ge 1 -and $idx -le [Math]::Min(30, $list.Count)) { [void](Copy-PathToClipboard ([string]$list[$idx - 1].Path)) }
-}
-
-function Write-ErrorSummary {
-    param($RunErrors, $RunMods)
-    $groups = @($RunErrors | Group-Object Module)
-    if ($groups.Count -eq 0) { return }
-    Write-Section 'Scan issues'
-    foreach ($g in $groups) {
-        $base = ([string]$g.Name) -replace ' \(administrator\)$', ''
-        $mod = $null
-        foreach ($m in @($RunMods)) { if ((([string]$m.Name) -replace ' \(administrator\)$', '') -eq $base) { $mod = $m } }
-        $n = $g.Count
-        $acc = @($g.Group | Where-Object { $_.Kind -eq 'AccessDenied' }).Count
-        $label = $base
-        if ($script:FriendlyModule.ContainsKey($base)) { $label = $script:FriendlyModule[$base] }
-        if ($mod -and $mod.Status -ne 'Completed') { $text = $label + ': stopped before it finished, some evidence may be missing.' }
-        elseif ($acc -eq $n) { $text = $label + ': ' + $n + ' item(s) could not be opened (access denied). Administrator rights give full coverage.' }
-        else { $text = $label + ': ' + $n + ' item(s) could not be read. The rest of the scan completed.' }
-        Write-Seg ('  ' + $script:G.Warn + ' ' + (Format-Cut $text ($script:W - 6))) 'Yellow'
-    }
-}
-
-function Write-FindingGroup {
-    param([string]$Title, $Items, $Infos)
-    $list = @($Items)
-    if ($list.Count -eq 0) { return }
-    Write-Host ''
-    Write-Seg ('  ' + $Title + '  (' + $list.Count + ')') 'White'
-    $detW = 26; $fileW = 22
-    $locW = $script:W - 4 - (4 + $detW + $fileW) - 6
-    if ($locW -lt 14) { $detW = 22; $fileW = 18; $locW = $script:W - 4 - (4 + $detW + $fileW) - 6 }
-    $rows = @($list | ForEach-Object {
-        $mark = [string]$_.Id; if ($_.Reviewed) { $mark += 'r' }
-        $ri = $Infos[[int]$_.Id]
-        $loc = $_.Path; if (-not $loc) { $loc = $_.Key }
-        $rc = 'Yellow'; if ($_.Class -eq 'HIGH') { $rc = 'Red' }
-        [pscustomobject]@{ Id = $mark; Det = $_.Detection; Name = $_.Name; Loc = $loc; Sub = $ri.Summary; SubColor = $ri.Color; RowColor = $rc }
-    })
-    $cols = @(
-        @{ Key = 'Id'; Title = '#'; Width = 4 },
-        @{ Key = 'Det'; Title = 'Detection'; Width = $detW },
-        @{ Key = 'Name'; Title = 'File'; Width = $fileW }
-    )
-    if ($locW -ge 10) { $cols += @{ Key = 'Loc'; Title = 'Location'; Width = $locW; PathStyle = $true; Color = { param($v) 'Gray' } } }
-    Write-Table $rows $cols -SubKey 'Sub'
-}
-
-function Show-LastReports {
-    $files = @(Get-ReportFiles)
-    if ($files.Count -eq 0) { Write-Status warn 'No report yet. Run a scan first.'; Wait-Enter; return }
-    $inv = [Globalization.CultureInfo]::InvariantCulture
-    while ($true) {
-        Show-Header 'Last Reports'
-        $shown = @($files | Select-Object -First 8)
-        $i = 0
-        $sep = '  ' + ($script:G.H * [Math]::Max(10, [Math]::Min(64, $script:W - 6)))
-        foreach ($f in $shown) {
-            $i++
-            $type = ''; $status = ''; $count = ''; $when = $f.LastWriteTime
-            try {
-                $j = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-                if ($j.PSObject.Properties['ScanType'] -and $j.ScanType) { $type = [string]$j.ScanType }
-                if ($j.PSObject.Properties['ScanStatus'] -and $j.ScanStatus) { $status = [string]$j.ScanStatus }
-                $mods = @($j.Modules)
-                if (-not $type) {
-                    if ($mods.Count -ge 8) { $type = 'Full System Scan' } elseif ($mods.Count -gt 0) { $type = [string]$mods[0].Name } else { $type = 'Scan' }
-                }
-                if (-not $status) {
-                    $status = 'Completed'
-                    if (@($mods | Where-Object { $_.Status -eq 'Cancelled' }).Count -gt 0) { $status = 'Cancelled' }
-                }
-                $count = [string]([int]$j.Summary.HighConfidence + [int]$j.Summary.Suspicious)
-                $gen = [datetime]::MinValue
-                if ([datetime]::TryParseExact([string]$j.Generated, 'yyyy-MM-dd HH:mm:ss', $inv, [Globalization.DateTimeStyles]::None, [ref]$gen)) { $when = $gen }
-            } catch { }
-            if (-not $type) { $type = 'Scan' }
-            Write-Seg ('  [' + $i + '] ' + $type.ToUpper()) 'Cyan'
-            Write-Seg ('      ' + $when.ToString('MMMM d, yyyy', $inv) + ' - ' + $when.ToString('h:mm tt', $inv)) 'White'
-            Write-Host ''
-            if ($status) { Write-Seg ('      Status:    ' + $status) 'Gray' }
-            if ($count) { Write-Seg ('      Findings:  ' + $count) 'Gray' }
-            Write-Seg ('      Report:    ' + (Format-PathCut ([IO.Path]::ChangeExtension($f.FullName, '.txt')) ($script:W - 18))) 'DarkGray'
-            Write-Host ''
-            Write-Seg $sep 'DarkCyan'
-            Write-Host ''
-        }
-        $pick = Read-Choice 'Report number to open, P and a number to copy its path, Enter to go back'
-        if (-not $pick) { return }
-        $m = [regex]::Match($pick, '^([Pp]?)\s*(\d+)$')
-        $idx = 0
-        if ($m.Success -and [int]::TryParse($m.Groups[2].Value, [ref]$idx) -and $idx -ge 1 -and $idx -le $shown.Count) {
-            if ($m.Groups[1].Value) { [void](Copy-PathToClipboard ([IO.Path]::ChangeExtension($shown[$idx - 1].FullName, '.txt'))) }
-            else { Show-ReportViewer $shown[$idx - 1] }
-        } else { Write-Status warn 'That is not a listed report.'; Start-Sleep -Milliseconds 900 }
-    }
-}
-
-function Test-MicrosoftNoise {
-    # True only for a DLL whose signature is a valid Microsoft one AND that shows no Minecraft, injection or cheat evidence.
-    # The decision rests on the signed file content, never on the file name.
-    param([string]$Path, [string]$Sig, [string]$Signer, $Indicators)
-    if (-not $Path -or -not $Path.ToLower().EndsWith('.dll')) { return $false }
-    $keep = @('McProcessReference', 'McReferences', 'HooksMcInternals', 'InjectsIntoMinecraft', 'StringCluster', 'ClientString', 'CheatClassCluster', 'ObfuscatedString', 'KnownHash', 'KnownName', 'LoadedInProcess', 'InGameDirectory', 'DllInGameData', 'Impostor', 'HashMismatchReference', 'MappedPE', 'Packed', 'MissingOnDisk', 'BadSignature', 'DeletedAfterRun', 'TraceCleared')
-    foreach ($i in @($Indicators)) { if ($keep -contains $i.Kind) { return $false } }
-    $status = $Sig; $who = $Signer
-    if ($status -ne 'Valid') {
-        if (@('', 'n/a', 'Unknown') -notcontains $status) { return $false }
-        try { if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false } } catch { return $false }
-        try { $g = Get-Sig $Path; $status = [string]$g.Status; $who = [string]$g.Signer } catch { return $false }
-    }
-    if ($status -ne 'Valid') { return $false }
-    return ($who -match '(?i)microsoft')
-}
-
-# ---- click timing analysis ----------------------------------------------------
-function Get-SeriesMedian {
-    param($Sorted)
-    $v = @($Sorted)
-    $n = $v.Count
-    if ($n -eq 0) { return 0.0 }
-    if ($n % 2 -eq 1) { return [double]$v[[int](($n - 1) / 2)] }
-    return (([double]$v[$n / 2 - 1] + [double]$v[$n / 2]) / 2.0)
-}
-
-function Get-LagMatch {
-    param($V, [int]$Lag, [double]$Tol)
-    $m = 0; $t = 0
-    for ($i = $Lag; $i -lt $V.Count; $i++) {
-        $t++
-        if ([Math]::Abs($V[$i] - $V[$i - $Lag]) -le $Tol) { $m++ }
-    }
-    if ($t -eq 0) { return 0.0 }
-    return ([double]$m / $t)
-}
-
-function Get-ClickAnalysis {
-    # Several independent checks, grouped into families so one fact is never counted twice.
-    # Speed alone never counts. Verdicts: Natural / Suspicious (needs a look) / Automated (decisive pattern or several agreeing families).
-    param($Intervals, $Hold)
-    $res = [pscustomobject]@{ Verdict = 'Natural'; Score = 0; Decisive = $false; Reasons = @(); Cv = 0.0 }
-    $iv = @($Intervals | ForEach-Object { [double]$_ })
-    $n = $iv.Count
-    if ($n -lt 20) { return $res }
-    $ms = Get-MeanSd $iv
-    $mean = [double]$ms[0]; $sd = [double]$ms[1]
-    if ($mean -le 0) { return $res }
-    $cv = $sd / $mean
-    $res.Cv = $cv
-    $sorted = @($iv | Sort-Object)
-    $med = Get-SeriesMedian $sorted
-    if ($med -le 0) { return $res }
-    $devs = @($iv | ForEach-Object { [Math]::Abs($_ - $med) } | Sort-Object)
-    $rcv = (1.4826 * (Get-SeriesMedian $devs)) / $med
-    $within = 0
-    foreach ($x in $iv) { if ([Math]::Abs($x - $med) -le (0.08 * $med)) { $within++ } }
-    $withinShare = $within / $n
-    $kurt = 0.0
-    if ($sd -gt 0) {
-        $m4 = 0.0
-        foreach ($x in $iv) { $z = ($x - $mean) / $sd; $m4 += $z * $z * $z * $z }
-        $kurt = ($m4 / $n) - 3.0
-    }
-    $buckets = @{}
-    foreach ($x in $iv) { $bk = [int][Math]::Floor($x / 5); if ($buckets.ContainsKey($bk)) { $buckets[$bk]++ } else { $buckets[$bk] = 1 } }
-    $top = 0
-    foreach ($bk in $buckets.Keys) { if ($buckets[$bk] -gt $top) { $top = $buckets[$bk] } }
-    $topShare = $top / $n
-
-    $fam = @{ reg = 0; shape = 0; range = 0; struct = 0; hold = 0 }
-    $why = New-Object System.Collections.ArrayList
-    $decisive = $false
-    $cvTxt = [string][Math]::Round($cv * 100, 1) + '%'
-
-    # 1) regularity
-    if ($cv -lt 0.03 -and $n -ge 30) { $decisive = $true }
-    if ($cv -lt 0.06) { $fam.reg = 2; [void]$why.Add('the gaps between clicks are almost identical (variation ' + $cvTxt + ')') }
-    elseif ($n -ge 25 -and $cv -lt 0.08) { $fam.reg = 1; [void]$why.Add('the gaps between clicks are unusually even (variation ' + $cvTxt + ')') }
-    if ($n -ge 30 -and $withinShare -ge 0.85 -and $rcv -lt 0.04 -and $cv -ge 0.06) { $fam.reg = 2; $decisive = $true; [void]$why.Add('almost every gap is the same, with a few longer pauses mixed in') }
-    if ($n -ge 25 -and $topShare -ge 0.5) { $fam.reg = 2; [void]$why.Add('over half of the gaps fall inside the same 5 ms window') }
-    # 2) distribution shape
-    if ($n -ge 50 -and $kurt -lt -0.9 -and $cv -le 0.30) { $fam.shape = 1; [void]$why.Add('the gaps are spread evenly between a minimum and a maximum, like a random-delay setting') }
-    if ($n -ge 60 -and $cv -ge 0.10 -and (($sorted[$n - 1] - $sorted[0]) / $med) -lt 0.6) { $fam.range = 1; [void]$why.Add('no long pauses or very short gaps in ' + $n + ' clicks, which hand clicking almost always has') }
-    # 3) structure over time
-    if ($n -ge 30) {
-        $tol = [Math]::Max(2.0, 0.03 * $med)
-        $bestR = 0.0; $bestP = 0
-        for ($p = 2; $p -le 8; $p++) { $r = Get-LagMatch $iv $p $tol; if ($r -gt $bestR) { $bestR = $r; $bestP = $p } }
-        if ($bestP -gt 0 -and $cv -ge 0.06 -and $bestR -ge 0.75) {
-            $ctrl = 0.0
-            for ($q = 1; $q -le 9; $q++) { if ($q % $bestP -ne 0) { $r = Get-LagMatch $iv $q $tol; if ($r -gt $ctrl) { $ctrl = $r } } }
-            if ($ctrl -le 0.4) { $fam.struct = 2; $decisive = $true; [void]$why.Add('a pattern of ' + $bestP + ' gaps repeats over and over') }
-        }
-        $den = 0.0
-        foreach ($x in $iv) { $den += ($x - $mean) * ($x - $mean) }
-        if ($den -gt 0 -and $fam.struct -lt 2) {
-            $a1 = 0.0; $a2 = 0.0
-            for ($i = 1; $i -lt $n; $i++) { $a1 += ($iv[$i] - $mean) * ($iv[$i - 1] - $mean) }
-            for ($i = 2; $i -lt $n; $i++) { $a2 += ($iv[$i] - $mean) * ($iv[$i - 2] - $mean) }
-            if (($a1 / $den) -le -0.6 -and ($a2 / $den) -ge 0.5) { $fam.struct = 2; $decisive = $true; [void]$why.Add('the gaps alternate between two values') }
-        }
-        if ($fam.struct -lt 1) {
-            $lo = [double]$sorted[[int][Math]::Floor(0.25 * ($n - 1))]; $hi = [double]$sorted[[int][Math]::Floor(0.9 * ($n - 1))]
-            if ($lo -gt 0 -and ($hi / $lo) -ge 3) {
-                $thr = [Math]::Sqrt($lo * $hi)
-                $fast = @($iv | Where-Object { $_ -lt $thr }); $slow = @($iv | Where-Object { $_ -ge $thr })
-                if ($fast.Count -ge 15 -and $slow.Count -ge 4) {
-                    $fs = Get-MeanSd $fast; $ss = Get-MeanSd $slow
-                    if ($fs[0] -gt 0 -and $ss[0] -gt 0 -and ($fs[1] / $fs[0]) -lt 0.06 -and ($ss[1] / $ss[0]) -lt 0.15) { $fam.struct = 1; [void]$why.Add('clicks come in bursts with an identical rhythm inside every burst') }
-                }
-            }
-        }
-    }
-    # 4) button hold time
-    $h = @($Hold | ForEach-Object { [double]$_ })
-    if ($h.Count -ge 20) {
-        $hs = Get-MeanSd $h
-        if ($hs[0] -gt 0 -and ((($hs[1] / $hs[0]) -lt 0.06) -or ($hs[0] -lt 20 -and $hs[1] -lt 2.5))) {
-            $fam.hold = 1
-            [void]$why.Add('the button is released after almost exactly the same time on every click (about ' + [Math]::Round($hs[0], 0) + ' ms)')
-        }
-    }
-    $score = 0; $strong = $false
-    foreach ($k in @($fam.Keys)) { $score += [int]$fam[$k]; if ([int]$fam[$k] -ge 2) { $strong = $true } }
-    $verdict = 'Natural'
-    if ($decisive -or $score -ge 4 -or ($strong -and $score -ge 3)) { $verdict = 'Automated' }
-    elseif ($score -ge 2) { $verdict = 'Suspicious' }
-    $res.Verdict = $verdict; $res.Score = $score; $res.Decisive = $decisive
-    if ($verdict -ne 'Natural') { $res.Reasons = @($why) }
-    return $res
-}
-
 function Get-Counts {
     $h = @($script:Findings | Where-Object { $_.Class -eq 'HIGH' }).Count
     $s = @($script:Findings | Where-Object { $_.Class -eq 'SUSPICIOUS' }).Count
@@ -4878,7 +3995,6 @@ function Get-Counts {
 
 function Show-FindingDetail {
     param($F)
-    $ri = Get-FindingRunInfo $F
     while ($true) {
         Show-Header ('Finding #' + $F.Id)
         $col = Get-ClassColor $F.Class
@@ -4888,12 +4004,10 @@ function Show-FindingDetail {
         $facts = @(
             @('Detection', $F.Detection), @('Name', $F.Name), @('Path', $F.Path), @('SHA-256', $F.Sha256),
             @('Signature', ($F.Signature + $(if ($F.Signer) { ' - ' + $F.Signer }))), @('Detected', $F.Detected),
-            @('Last run', $ri.LastRunText), @('State', $ri.StateText), @('Closed', $ri.ClosedText), @('MC timing', $ri.Rel),
             @('Found by', ($F.Modules -join ', ')), @('Reviewed', $rv)
         )
         foreach ($p in $facts) {
-            $val = [string]$p[1]
-            if (-not $val) { if (@('Last run', 'State', 'Closed', 'MC timing') -contains $p[0]) { continue }; $val = '-' }
+            $val = [string]$p[1]; if (-not $val) { $val = '-' }
             Write-Seg ('  ' + ([string]$p[0]).PadRight(11)) 'DarkGray' -NoNewline
             Write-Seg (Format-Cut $val ($script:W - 16)) 'White'
         }
@@ -4919,8 +4033,8 @@ function Show-FindingDetail {
         $n = 0
         foreach ($st in $F.Steps) { $n++; Write-Seg ('  ' + $n + '. ' + (Format-Cut $st ($script:W - 8))) 'Gray' }
         Write-Host ''
-        $menuLine = '  [R] mark reviewed   [A] allowlist hash   [P] copy path   [C] copy details   [B] back'
-        if (-not (Test-Permission 'Allowlist.Manage')) { $menuLine = '  [R] mark reviewed   [P] copy path   [C] copy details   [B] back' }
+        $menuLine = '  [R] mark reviewed   [A] allowlist hash   [C] copy to clipboard   [B] back'
+        if (-not (Test-Permission 'Allowlist.Manage')) { $menuLine = '  [R] mark reviewed   [C] copy to clipboard   [B] back' }
         Write-Seg $menuLine 'Cyan'
         $a = (Read-Choice 'Action').ToUpper()
         switch ($a) {
@@ -4944,11 +4058,9 @@ function Show-FindingDetail {
             }
             'C' {
                 $txt = "[{0}] {1}`r`nName: {2}`r`nPath: {3}`r`nSHA-256: {4}`r`nSignature: {5}`r`nIndicators: {6}`r`n{7}" -f (Get-ClassLabel $F.Class), $F.Detection, $F.Name, $F.Path, $F.Sha256, $F.Signature, (($F.Indicators | ForEach-Object { $_.Text }) -join ' | '), $F.Explanation
-                $txt = $txt + "`r`nRun info: " + $ri.Summary
                 try { Set-Clipboard -Value $txt; Write-Status ok 'Copied.' } catch { Write-Status warn 'Clipboard is not available in this session.' }
                 Start-Sleep -Milliseconds 900
             }
-            'P' { [void](Copy-PathToClipboard ([string]$F.Path)) }
             'B' { return }
             '' { return }
         }
@@ -4965,13 +4077,11 @@ function Show-ScanResults {
     $nSus = @($bad | Where-Object { $_.Class -eq 'SUSPICIOUS' }).Count
     $cancelled = @($runMods | Where-Object { $_.Status -eq 'Cancelled' }).Count -gt 0
 
-    $script:ProcSnap = $null; $script:ModSet = $null; $script:McSess = $null
-
     while ($true) {
         Show-Header ($Title + ' - Results')
-        if ($nHigh -gt 0) { Write-Seg ("  $($script:G.Bad) HIGH CONFIDENCE: $nHigh" + $(if ($nSus) { ", plus $nSus suspicious" })) 'Red' }
-        elseif ($nSus -gt 0) { Write-Seg "  $($script:G.Warn) SUSPICIOUS: $nSus finding(s) to review" 'Yellow' }
-        else { Write-Seg "  $($script:G.Ok) CLEAN: nothing suspicious found" 'Green' }
+        if ($nHigh -gt 0) { Write-Seg ("  $($script:G.Bad) HIGH CONFIDENCE: $nHigh finding(s) with multiple independent indicators" + $(if ($nSus) { ", plus $nSus suspicious" })) 'Red' }
+        elseif ($nSus -gt 0) { Write-Seg "  $($script:G.Warn) SUSPICIOUS: $nSus anomaly(ies) need manual investigation (not proof of cheating)" 'Yellow' }
+        else { Write-Seg "  $($script:G.Ok) CLEAN: no suspicious indicators found within the inspected scope" 'Green' }
         if ($cancelled) { Write-Status warn 'The scan was cancelled, so these results are partial.' }
 
         Write-Section 'Modules'
@@ -4994,48 +4104,38 @@ function Show-ScanResults {
         }
 
         $runErrs = @($script:Errors | Select-Object -Skip $script:RunErrStart)
-        if ($runErrs.Count -gt 0) { Write-ErrorSummary $runErrs $runMods }
-
-        $pathItems = New-Object System.Collections.ArrayList
-        foreach ($f in $bad) { if ($f.Path) { [void]$pathItems.Add([pscustomobject]@{ Label = ('#' + $f.Id + '  ' + $f.Name); Path = [string]$f.Path }) } }
-        foreach ($r in @($script:LastRows)) {
-            if ($r.PSObject.Properties['Path'] -and $r.Path) {
-                $nm = ''; if ($r.PSObject.Properties['Name']) { $nm = [string]$r.Name }
-                if (-not $nm) { $nm = [IO.Path]::GetFileName([string]$r.Path) }
-                if (@($pathItems | Where-Object { $_.Path -eq [string]$r.Path }).Count -eq 0) { [void]$pathItems.Add([pscustomobject]@{ Label = $nm; Path = [string]$r.Path }) }
+        if ($runErrs.Count -gt 0) {
+            Write-Section 'Errors and warnings'
+            $acc = @($runErrs | Where-Object { $_.Kind -eq 'AccessDenied' }).Count
+            if ($acc -gt 0) { Write-Status warn "$acc access-denied item(s). Running as Administrator reduces these." }
+            foreach ($e in @($runErrs | Select-Object -First 6)) {
+                Write-Seg ('  ' + $script:G.Warn + ' ' + (Format-Cut ($e.Module + ' / ' + $e.Target + ': ' + $e.Message) ($script:W - 6))) 'Yellow'
             }
+            if ($runErrs.Count -gt 6) { Write-Seg ("  ... and $($runErrs.Count - 6) more (saved in the report)") 'DarkGray' }
         }
 
         if ($bad.Count -gt 0) {
-            Write-McSessionPanel
             Write-Section 'Findings'
-            $today = (Get-Date).Date
-            $infos = @{}
-            foreach ($f in $bad) { $infos[[int]$f.Id] = Get-FindingRunInfo $f }
-            $gToday = @(); $gPrev = @(); $gOther = @()
-            foreach ($f in $bad) {
-                $ri = $infos[[int]$f.Id]
-                if ($null -ne $ri.LastRun) { if ($ri.LastRun.Date -eq $today) { $gToday += $f } else { $gPrev += $f } }
-                else { $gOther += $f }
-            }
-            $gToday = @($gToday | Sort-Object { $infos[[int]$_.Id].LastRun } -Descending)
-            $gPrev = @($gPrev | Sort-Object { $infos[[int]$_.Id].LastRun } -Descending)
-            Write-FindingGroup 'TODAY' $gToday $infos
-            Write-FindingGroup 'PREVIOUS ACTIVITY' $gPrev $infos
-            $otherTitle = 'OTHER FINDINGS'
-            if ($gToday.Count -eq 0 -and $gPrev.Count -eq 0) { $otherTitle = 'FINDINGS' }
-            Write-FindingGroup $otherTitle $gOther $infos
+            $frows = @($bad | ForEach-Object {
+                $mark = [string]$_.Id; if ($_.Reviewed) { $mark += 'r' }
+                $loc = $_.Path; if (-not $loc) { $loc = $_.Key }
+                [pscustomobject]@{ Id = $mark; Class = (Get-ClassLabel $_.Class $true); Det = $_.Detection; Name = $_.Name; Sha = (Format-ShaShort $_.Sha256); Sig = $_.Signature; Loc = $loc }
+            })
+            $fixed = 4 + 9 + 24 + 20 + 14 + 10
+            $locW = $script:W - 4 - $fixed - (2 * 6)
+            $cols = @(
+                @{ Key = 'Id'; Title = '#'; Width = 4 },
+                @{ Key = 'Class'; Title = 'Class'; Width = 9; Color = { param($v) if ($v -like 'HIGH*') { 'Red' } else { 'Yellow' } } },
+                @{ Key = 'Det'; Title = 'Detection'; Width = 24 },
+                @{ Key = 'Name'; Title = 'File / process'; Width = 20 },
+                @{ Key = 'Sha'; Title = 'SHA-256'; Width = 14 },
+                @{ Key = 'Sig'; Title = 'Signature'; Width = 10 }
+            )
+            if ($locW -ge 10) { $cols += @{ Key = 'Loc'; Title = 'Location'; Width = $locW; PathStyle = $true } }
+            Write-Table $frows $cols
             Write-Host ''
-            $pick = Read-Choice 'Finding # for details, P to copy a path, Enter to go back'
+            $pick = Read-Choice 'Enter a finding # for full details, or press Enter to go back'
             if (-not $pick) { return }
-            $pm = [regex]::Match($pick, '^[Pp]\s*(\d+)$')
-            if ($pm.Success) {
-                $pid2 = [int]$pm.Groups[1].Value
-                $pf = $bad | Where-Object { $_.Id -eq $pid2 } | Select-Object -First 1
-                if ($pf) { [void](Copy-PathToClipboard ([string]$pf.Path)) } else { Write-Status warn 'That is not a listed finding number.'; Start-Sleep -Milliseconds 900 }
-                continue
-            }
-            if ($pick -match '^[Pp]$') { Select-PathToCopy $pathItems; continue }
             $num = 0
             if ([int]::TryParse(($pick -replace 'r', ''), [ref]$num)) {
                 $f = $bad | Where-Object { $_.Id -eq $num } | Select-Object -First 1
@@ -5044,12 +4144,8 @@ function Show-ScanResults {
             Write-Status warn 'That is not a listed finding number.'
             Start-Sleep -Milliseconds 900
         } else {
-            if ($pathItems.Count -gt 0) {
-                Write-Host ''
-                $a = Read-Choice 'P to copy a path, Enter to return to the menu'
-                if ($a -match '^[Pp]$') { Select-PathToCopy $pathItems; continue }
-                return
-            }
+            Write-Host ''
+            Write-Seg '  A clean result is not proof. See Evidence Reports for the stated limitations.' 'DarkGray'
             Wait-Enter 'Press Enter to return to the menu'
             return
         }
@@ -5072,16 +4168,13 @@ function Export-TaskResults {
             Observed = @($fi.Observed)
         }
     })
-    $tl = $null
-    try { $tl = New-TimelineExport } catch { }
-    $o = [pscustomobject]@{ Findings = $fnd; Observations = @($script:Observations); Errors = @($script:Errors); Modules = @($script:ModResults); IsAdmin = (Test-IsAdmin); Timeline = $tl }
+    $o = [pscustomobject]@{ Findings = $fnd; Observations = @($script:Observations); Errors = @($script:Errors); Modules = @($script:ModResults); IsAdmin = (Test-IsAdmin) }
     $o | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 
 function Import-TaskResults {
     param([string]$Path)
     $j = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($j.PSObject.Properties['Timeline']) { Import-TimelineData $j.Timeline }
     foreach ($f in @($j.Findings)) {
         $ind = New-Object System.Collections.ArrayList
         foreach ($i in @($f.Indicators)) { [void]$ind.Add((New-Indicator ([string]$i.Kind) ([string]$i.Text) -Weight ([int]$i.Weight))) }
@@ -5288,13 +4381,16 @@ function Show-Completion {
     Show-Header ($Title + ' - finished')
     if ($cancelled) {
         Write-Seg "  $($script:G.Warn) SCAN CANCELLED - only part of the checks ran" 'Yellow'
-        Write-Seg '  The results below are partial.' 'Gray'
+        Write-Seg '  Nothing was changed on this PC. The results below are partial.' 'Gray'
     } elseif ($nHigh -gt 0) {
         Write-Seg "  $($script:G.Bad) RESULT: LIKELY CHEAT FOUND" 'Red'
+        Write-Seg '  Several independent signs of cheating were found and re-checked.' 'Gray'
     } elseif ($nSus -gt 0) {
         Write-Seg "  $($script:G.Warn) RESULT: SOME THINGS NEED A LOOK" 'Yellow'
+        Write-Seg '  Unusual items were found. This is NOT proof of cheating - a staff member should review them.' 'Gray'
     } else {
         Write-Seg "  $($script:G.Ok) RESULT: NOTHING SUSPICIOUS FOUND" 'Green'
+        Write-Seg '  This is not a guarantee: no scan can prove that nothing was used.' 'Gray'
     }
     Write-Section 'What was checked'
     foreach ($m in $runMods) {
@@ -5311,7 +4407,7 @@ function Show-Completion {
     $c2 = 'Green'; if ($nSus -gt 0) { $c2 = 'Yellow' }
     Write-Seg ('  Confirmed detections (high confidence): ' + $nHigh) $c1
     Write-Seg ('  Suspicious findings (need a human look): ' + $nSus) $c2
-    if ($errs -gt 0) { Write-Seg ('  ' + $errs + ' item(s) skipped. Details are in the report.') 'DarkGray' }
+    if ($errs -gt 0) { Write-Seg ('  Items that could not be read: ' + $errs + ' (permission or files that disappeared)') 'DarkGray' }
     Write-Host ''
     if ($script:LastReportBase) {
         Write-Seg '  Report saved automatically:' 'Cyan'
@@ -5399,9 +4495,6 @@ function Invoke-ScanAction {
             Write-Status warn 'Scan cancelled by you. Nothing was changed on this PC. Showing what was found so far.'
             Start-Sleep -Milliseconds 1500
         }
-        $script:ScanTitle = $Title
-        $script:ScanStatus = 'Completed'
-        if ($script:CancelAll) { $script:ScanStatus = 'Cancelled' }
         $script:LastReportBase = ''
         try { $script:LastReportBase = Save-Report } catch { Write-Log 'WARN' ('Report could not be saved: ' + $_.Exception.Message) }
         if (Show-Completion $Title) { Show-ScanResults $Title }
@@ -5911,7 +5004,6 @@ function Invoke-JavaFullScan {
 # Process inspector
 # ---------------------------------------------------------------------------
 function Show-ProcessInspector {
-    if (-not (Assert-Permission 'Scan.Run')) { return }
     Show-Header 'Minecraft Process Inspector'
     $procs = @(Get-BedrockProc)
     if ($procs.Count -eq 0) {
@@ -5919,7 +5011,6 @@ function Show-ProcessInspector {
         Wait-Enter
         return
     }
-    $pathItems = New-Object System.Collections.ArrayList
     foreach ($p in $procs) {
         try { $p.Refresh() } catch { }
         $path = ''; try { $path = [string]$p.Path } catch { $path = '(access denied)' }
@@ -5931,12 +5022,11 @@ function Show-ProcessInspector {
         foreach ($m in $mods) {
             if ($m.FileName.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase)) { $sys++ }
             elseif (Test-PathLike $m.FileName $script:GameDirs) { $game++ }
-            else { $other++; [void]$pathItems.Add([pscustomobject]@{ Label = [string]$m.ModuleName; Path = [string]$m.FileName }) }
+            else { $other++ }
         }
         $sig = ''
         if ($path -and (Test-Path -LiteralPath $path)) { $g = Get-Sig $path; $sig = $g.Status; if ($g.Signer) { $sig += ' - ' + $g.Signer } }
         $ver = Get-McVersion; if (-not $ver) { $ver = '(unavailable)' }
-        if ($path -and $path -ne '(access denied)') { $pathItems.Insert(0, [pscustomobject]@{ Label = 'Minecraft.Windows.exe'; Path = $path }) }
         Write-Section ('Process ' + $p.Id)
         $rows = @(
             @('Process ID', [string]$p.Id), @('Executable', $path), @('Executable signature', $sig), @('Package version', $ver),
@@ -5951,15 +5041,10 @@ function Show-ProcessInspector {
         if ($modErr) { Write-Status warn ('Modules unreadable: ' + $modErr) }
         else {
             Write-Seg ('  ' + 'Loaded modules'.PadRight(22)) 'DarkGray' -NoNewline
-            Write-Seg ("$($mods.Count) total: $sys Windows, $game Minecraft, $other other") 'White'
+            Write-Seg ("$($mods.Count) total: $sys Windows, $game Minecraft, $other other (inspect these with the DLL Scanner)") 'White'
         }
     }
-    while ($true) {
-        Write-Host ''
-        $a = Read-Choice 'P to copy a path, Enter to go back'
-        if ($a -match '^[Pp]$') { Select-PathToCopy $pathItems; continue }
-        return
-    }
+    Wait-Enter
 }
 
 # ---------------------------------------------------------------------------
@@ -5977,7 +5062,7 @@ function New-ReportObject {
             Path = $fi.Path; Sha256 = $fi.Sha256; Signature = $fi.Signature; Signer = $fi.Signer; Detected = $fi.Detected
             Modules = @($fi.Modules)
             Indicators = @($fi.Indicators | ForEach-Object { [pscustomobject]@{ Kind = $_.Kind; Text = $_.Text; Weight = $_.Weight } })
-            RunInfo = (Get-FindingRunInfo $fi | ForEach-Object { [pscustomobject]@{ LastRun = (ConvertTo-Stamp $_.LastRun); State = $_.State; ClosedAt = (ConvertTo-Stamp $_.ClosedAt); WhyNoCloseTime = $_.Why; VsMinecraft = $_.Rel; Summary = $_.Summary } }); ObservedFacts = @($fi.Observed); AutomatedInterpretation = $fi.Explanation; RecommendedSteps = @($fi.Steps); Reviewed = $fi.Reviewed; Confirmation = $fi.Confirmation
+            ObservedFacts = @($fi.Observed); AutomatedInterpretation = $fi.Explanation; RecommendedSteps = @($fi.Steps); Reviewed = $fi.Reviewed; Confirmation = $fi.Confirmation
         }
     })
     $scope = @(
@@ -6002,13 +5087,12 @@ function New-ReportObject {
         'A clean result is not proof that no cheat was used.'
     )
     [pscustomobject]@{
-        Tool = 'BEDROCK SS'; ScanType = $script:ScanTitle; ScanStatus = $script:ScanStatus; Version = $script:Version; IndicatorDatabase = $script:DbVersion; Publisher = $script:Publisher; Role = $script:Auth.Role; Operator = $script:Auth.Name; OperatorId = $script:Auth.Id
+        Tool = 'BEDROCK SS'; Version = $script:Version; IndicatorDatabase = $script:DbVersion; Publisher = $script:Publisher; Role = $script:Auth.Role; Operator = $script:Auth.Name; OperatorId = $script:Auth.Id
         Generated = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); Machine = $env:COMPUTERNAME; WindowsUser = $env:USERNAME
         OperatingSystem = $os; RanAsAdministrator = $isAdmin; MinecraftRunning = ($procs.Count -gt 0); MinecraftPackageVersion = (Get-McVersion)
         Summary = [pscustomobject]@{ HighConfidence = $c.High; Suspicious = $c.Suspicious; CleanObservations = $c.Clean
             FilesInspected = $script:SeenFiles.Count; ModulesInspected = $script:SeenModules.Count }
         Scope = $scope
-        MinecraftLaunchTimeline = @(Get-McTimelineForReport)
         Modules = @($script:ModResults)
         Findings = $fnd
         Observations = @($script:Observations)
@@ -6028,23 +5112,6 @@ function ConvertTo-ReportText {
     [void]$t.Add("Machine/User : $($R.Machine) / $($R.WindowsUser)   Administrator: $($R.RanAsAdministrator)")
     [void]$t.Add("Windows      : $($R.OperatingSystem)")
     [void]$t.Add("Minecraft    : running=$($R.MinecraftRunning)   package version=$($R.MinecraftPackageVersion)")
-    [void]$t.Add('')
-    [void]$t.Add('MINECRAFT LAUNCH TIMELINE (from running processes, Prefetch and Windows history; "not recorded" means Windows kept no record)')
-    $tlA = @()
-    if ($R.PSObject.Properties['MinecraftLaunchTimeline']) { $tlA = @($R.MinecraftLaunchTimeline) }
-    if ($tlA.Count -eq 0) { [void]$t.Add('  No Minecraft launch was found.') }
-    foreach ($s in $tlA) {
-        if ($null -eq $s) { continue }
-        [void]$t.Add("  $($s.Edition)")
-        $cl = 'not running'; if ($s.Running) { $cl = [string]$s.CurrentLaunch + '  (PID ' + [string]$s.ProcessId + ')' }
-        [void]$t.Add("    Current launch      : $cl")
-        $ll = 'not available'; if ($s.LastLaunch) { $ll = [string]$s.LastLaunch + '  (' + [string]$s.LastLaunchSource + ')' }
-        [void]$t.Add("    Last launch         : $ll")
-        $lc = 'not recorded'; if ($s.LastSessionClosed) { $lc = [string]$s.LastSessionClosed }
-        [void]$t.Add("    Last session closed : $lc")
-        if ($s.LaunchBefore) { [void]$t.Add("    Launch before that  : $($s.LaunchBefore)  ($($s.LaunchBeforeSource))") }
-        if ($s.Note) { [void]$t.Add("    Note                : $($s.Note)") }
-    }
     [void]$t.Add('')
     [void]$t.Add('SCOPE (what was inspected)')
     foreach ($s in $R.Scope) { [void]$t.Add("  - $s") }
@@ -6070,7 +5137,6 @@ function ConvertTo-ReportText {
         [void]$t.Add("    SHA-256   : $($f.Sha256)")
         [void]$t.Add("    Signature : $($f.Signature) $($f.Signer)")
         [void]$t.Add("    Detected  : $($f.Detected)   Found by: $(@($f.Modules) -join ', ')   Reviewed: $($f.Reviewed)")
-        if ($f.PSObject.Properties['RunInfo'] -and $f.RunInfo) { [void]$t.Add("    Run info  : $($f.RunInfo.Summary)") }
         foreach ($o in @($f.ObservedFacts)) { [void]$t.Add("    $o") }
         [void]$t.Add('  INDICATORS')
         foreach ($i in @($f.Indicators)) { [void]$t.Add("    - $($i.Kind) (weight $($i.Weight)): $($i.Text)") }
@@ -6472,14 +5538,25 @@ function Show-MainMenu {
     Show-Header -Full
     Show-Dashboard
     Write-Host ''
-    Write-Seg '  OWNER PANEL' 'White'
-    Write-Host ''
     $items = @(
-        @(1, 'Evidence Reports', 'View, compare and save reports'),
-        @(2, 'Allowlist Management', 'Legitimate software that should not be flagged'),
-        @(3, 'Settings', 'Scan options, report folder, appearance, indicators'),
-        @(4, 'Owner Console', 'Staff keys, audit log, signed policy, release helper, recovery'),
-        @(5, 'Back', 'Return to the main menu')
+        @(1, 'Full System Scan', 'Run every module and save an evidence report'),
+        @(2, 'DLL Scanner', 'Inspect DLLs loaded in Minecraft and in its data folders'),
+        @(3, 'Lua Scanner', 'Find and read-check Lua scripts'),
+        @(4, 'Injection Investigation', 'Injector traces: BAM, Prefetch, running processes'),
+        @(5, 'Minecraft Process Inspector', 'Process facts and module breakdown'),
+        @(6, 'Memory Integrity Scanner', 'Detect manually mapped code in game memory'),
+        @(7, 'Recent File Activity', 'Recently created/changed DLL, Lua, EXE and archives'),
+        @(8, 'Digital Signature Scanner', 'Signature status of non-system modules'),
+        @(9, 'Hash Scanner', 'SHA-256 of added modules/files vs the indicator database'),
+        @(10, 'Evidence Reports', 'View, compare and save reports'),
+        @(11, 'Allowlist Management', 'Legitimate software that should not be flagged'),
+        @(12, 'Settings', 'Scan options, report folder, appearance, indicators'),
+        @(13, 'String Scanner', 'Obfuscation-aware cheat strings in modules, memory and scripts'),
+        @(14, 'Auto Clicker Scanner', 'Known and unknown auto clickers, macros and scripts'),
+        @(15, 'Execution History', 'Programs that ran before, even if deleted'),
+        @(16, 'Click Pattern Test', '15 second test of how the player clicks'),
+        @(17, 'Owner Console', 'Staff keys, audit log, signed policy, release helper, recovery'),
+        @(18, 'Back', 'Return to the simple menu')
     )
     foreach ($it in $items) {
         Write-Seg ('  [' + ([string]$it[0]).PadLeft(2) + '] ') 'Cyan' -NoNewline
@@ -6493,20 +5570,33 @@ function Start-AdvancedMenu {
     while ($true) {
         if (-not (Assert-Permission 'Advanced.Open')) { return }
         Show-MainMenu
-        $choice = Read-Choice 'Select an option (1-5)'
+        $choice = Read-Choice 'Select an option (1-18)'
         $num = 0
-        if (-not [int]::TryParse($choice, [ref]$num) -or $num -lt 1 -or $num -gt 5) {
-            Write-Status warn 'Please enter a number from 1 to 5.'
+        if (-not [int]::TryParse($choice, [ref]$num) -or $num -lt 1 -or $num -gt 18) {
+            Write-Status warn 'Invalid selection. Please enter a number from 1 to 18.'
             Start-Sleep -Milliseconds 1000
             continue
         }
         try {
             switch ($num) {
-                1 { Show-ReportsMenu }
-                2 { Show-AllowlistMenu }
-                3 { Show-SettingsMenu }
-                4 { Show-OwnerConsole }
-                5 { return }
+                1  { Invoke-ScanAction 'Full System Scan' { Invoke-FullScan } }
+                2  { Invoke-ScanAction 'DLL Scanner' { Invoke-DllScan } }
+                3  { Invoke-ScanAction 'Lua Scanner' { Invoke-LuaScan } }
+                4  { Invoke-ScanAction 'Injection Investigation' { Invoke-InjectionStep; Invoke-HistoryScan; Invoke-ClickerScan; Invoke-Correlation } }
+                5  { Show-ProcessInspector }
+                6  { Invoke-ScanAction 'Memory Integrity Scanner' { Invoke-MemoryScan; Invoke-MemoryElevationIfNeeded } }
+                7  { Invoke-ScanAction 'Recent File Activity' { Invoke-RecentFileScan } }
+                8  { Invoke-ScanAction 'Digital Signature Scanner' { Invoke-SignatureScan } }
+                9  { Invoke-ScanAction 'Hash Scanner' { Invoke-HashScan } }
+                10 { Show-ReportsMenu }
+                11 { Show-AllowlistMenu }
+                12 { Show-SettingsMenu }
+                13 { Invoke-ScanAction 'String Scanner' { Invoke-StringScan; Invoke-MemoryElevationIfNeeded } }
+                14 { Invoke-ScanAction 'Auto Clicker Scanner' { Invoke-ClickerScan } }
+                15 { Invoke-ScanAction 'Execution History' { Invoke-InjectionStep; Invoke-HistoryScan; Invoke-Correlation } }
+                16 { Invoke-ScanAction 'Click Pattern Test' { Invoke-ClickTest } }
+                17 { Show-OwnerConsole }
+                18 { return }
             }
         } catch {
             Write-Status bad ('Unexpected error: ' + $_.Exception.Message)
@@ -6521,36 +5611,27 @@ function Show-SimpleMenu {
     Show-Header -Full
     if (@(Get-BedrockProc).Count -gt 0) { Write-Status ok 'Minecraft Bedrock is running.' }
     else { Write-Status warn 'Minecraft Bedrock is not running. Open it and join a world for the best results.' }
-    Write-Seg ('  Signed in: ' + $script:Auth.Name + '  (' + $script:Auth.Role + ')') 'DarkGray'
-    if (-not $script:NativeOk) { Write-Status warn 'Memory checks are unavailable on this PC. Everything else still works.' }
+    Write-Seg '  Nothing on this PC is changed, deleted or sent anywhere. Reports are saved automatically.' 'DarkGray'
+    if ($script:Auth.Role -eq 'OWNER') { Write-Seg '  Signed in as owner.' 'DarkGray' }
+    if (-not $script:NativeOk) { Write-Status warn 'Memory checks are unavailable on this PC (the helper code could not be built). Everything else still works.' }
     Write-Host ''
-    Write-Seg '  MAIN MENU' 'White'
+    Write-Seg '  What would you like to do?' 'White'
     Write-Host ''
-    $ownerLine = 'Owner only.'
-    if ($script:Auth.Role -eq 'OWNER') { $ownerLine = 'Reports, allowlist, settings and owner tools.' }
     $items = @(
-        @(1, 'Full System Scan', 'Run every module and save an evidence report'),
-        @(2, 'DLL Scanner', 'Inspect DLLs loaded in Minecraft and its data folders'),
-        @(3, 'Lua Scanner', 'Find and inspect Lua scripts'),
-        @(4, 'Injection Investigation', 'Investigate injector traces, BAM, Prefetch, and running processes'),
-        @(5, 'Minecraft Process Inspector', 'Inspect Minecraft processes and their loaded modules'),
-        @(6, 'Memory Integrity Scanner', 'Detect manually mapped code and suspicious modifications in game memory'),
-        @(7, 'Recent File Activity', 'Find recently created or modified DLLs, Lua scripts, executables, and archives'),
-        @(8, 'Digital Signature Scanner', 'Check signature information for relevant non-system modules'),
-        @(9, 'Hash Scanner', 'Compare SHA-256 hashes against the indicator database'),
-        @(10, 'String Scanner', 'Find cheat strings in modules, memory and scripts, even when disguised'),
-        @(11, 'Click Pattern Test', '15 second test of how the player clicks'),
-        @(12, 'Execution History', 'Programs that ran before, even if deleted'),
-        @(13, 'Auto Clicker Scanner', 'Known and unknown auto clickers, macros and scripts'),
-        @(14, 'Quick Scan', 'DLL, signature, hash and Lua checks. About 1 minute'),
-        @(15, 'Last Reports', 'Reports from recent scans'),
-        @(16, 'Owner Panel', $ownerLine),
-        @(17, 'Exit', '')
+        @(1, 'Quick Scan', 'Programs and scripts connected to Minecraft. About 1 minute.'),
+        @(2, 'Full Scan', 'Everything below, plus a second check. 3-5 minutes. Recommended.'),
+        @(3, 'Hidden Cheat Names', 'Finds cheat names even when they are disguised.'),
+        @(4, 'Recent Files', 'Files that were downloaded or changed lately.'),
+        @(5, 'Windows Traces', 'Injectors and clickers that ran, even if deleted (asks permission).'),
+        @(6, 'Last Report', 'Shows the report of your latest scan.'),
+        @(7, 'Click Test', '15 second test that spots auto-clicking by how it clicks.'),
+        @(8, 'Advanced Menu', $(if ($script:Auth.Role -eq 'OWNER') { 'Single scanners, allowlist, settings and owner tools.' } else { 'Owner only.' })),
+        @(9, 'Exit', '')
     )
     foreach ($it in $items) {
-        Write-Seg ('  [' + ([string]$it[0]).PadLeft(2) + '] ') 'Cyan' -NoNewline
-        Write-Seg ($it[1].PadRight(30)) 'White' -NoNewline
-        Write-Seg (Format-Cut $it[2] ($script:W - 42)) 'DarkGray'
+        Write-Seg ('   [' + $it[0] + '] ') 'Cyan' -NoNewline
+        Write-Seg ($it[1].PadRight(20)) 'White' -NoNewline
+        Write-Seg (Format-Cut $it[2] ($script:W - 30)) 'DarkGray'
     }
     Write-Host ''
 }
@@ -6568,32 +5649,28 @@ function Start-BedrockSS {
 
     while ($true) {
         Show-SimpleMenu
-        $choice = Read-Choice 'Select an option (1-17)'
+        $choice = Read-Choice 'Type a number and press Enter'
         $num = 0
-        if (-not [int]::TryParse($choice, [ref]$num) -or $num -lt 1 -or $num -gt 17) {
-            Write-Status warn 'Please enter a number from 1 to 17.'
+        if (-not [int]::TryParse($choice, [ref]$num) -or $num -lt 1 -or $num -gt 9) {
+            Write-Status warn 'Please type a number from 1 to 9.'
             Start-Sleep -Milliseconds 1000
             continue
         }
         try {
             switch ($num) {
-                1  { Invoke-ScanAction 'Full System Scan' { Invoke-AutoBody } }
-                2  { Invoke-ScanAction 'DLL Scanner' { Invoke-DllScan } }
-                3  { Invoke-ScanAction 'Lua Scanner' { Invoke-LuaScan } }
-                4  { Invoke-ScanAction 'Injection Investigation' { Invoke-InjectionStep; Invoke-HistoryScan; Invoke-ClickerScan; Invoke-Correlation } }
-                5  { Show-ProcessInspector }
-                6  { Invoke-ScanAction 'Memory Integrity Scanner' { Invoke-MemoryScan; Invoke-MemoryElevationIfNeeded } }
-                7  { Invoke-ScanAction 'Recent File Activity' { Invoke-RecentFileScan } }
-                8  { Invoke-ScanAction 'Digital Signature Scanner' { Invoke-SignatureScan } }
-                9  { Invoke-ScanAction 'Hash Scanner' { Invoke-HashScan } }
-                10 { Invoke-ScanAction 'String Scanner' { Invoke-StringScan; Invoke-MemoryElevationIfNeeded } }
-                11 { Invoke-ScanAction 'Click Pattern Test' { Invoke-ClickTest } }
-                12 { Invoke-ScanAction 'Execution History' { Invoke-InjectionStep; Invoke-HistoryScan; Invoke-Correlation } }
-                13 { Invoke-ScanAction 'Auto Clicker Scanner' { Invoke-ClickerScan } }
-                14 { Invoke-ScanAction 'Quick Scan' { Invoke-DllScan; Invoke-SignatureScan; Invoke-HashScan; Invoke-LuaScan } }
-                15 { Show-LastReports }
-                16 { Start-AdvancedMenu }
-                17 {
+                1 { Invoke-ScanAction 'Quick Scan' { Invoke-DllScan; Invoke-SignatureScan; Invoke-HashScan; Invoke-LuaScan } }
+                2 { Invoke-ScanAction 'Full Scan' { Invoke-AutoBody } }
+                3 { Invoke-ScanAction 'Hidden Cheat Names' { Invoke-StringScan; Invoke-MemoryElevationIfNeeded } }
+                4 { Invoke-ScanAction 'Recent Files' { Invoke-RecentFileScan } }
+                5 { Invoke-ScanAction 'Windows Traces' { Invoke-InjectionStep; Invoke-HistoryScan; Invoke-ClickerScan; Invoke-Correlation } }
+                6 {
+                    $files = @(Get-ReportFiles)
+                    if ($files.Count -eq 0) { Write-Status warn 'No report yet. Run a scan first.'; Wait-Enter }
+                    else { Show-ReportViewer $files[0] }
+                }
+                7 { Invoke-ScanAction 'Click Pattern Test' { Invoke-ClickTest } }
+                8 { Start-AdvancedMenu }
+                9 {
                     Show-Header 'Goodbye'
                     Write-Status ok ('Closing BEDROCK SS. Reports are in: ' + (Get-ReportDir))
                     Write-Host ''
