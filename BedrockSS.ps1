@@ -20,7 +20,7 @@ param(
 Set-StrictMode -Version 1.0
 $ErrorActionPreference = 'Stop'
 
-$script:Version   = '2.5.0'
+$script:Version   = '2.6.0'
 $script:DbVersion = '2026.11.10'
 $script:Publisher = 'Malasca'
 $script:SelfPath  = ''
@@ -645,23 +645,15 @@ function Unprotect-Bytes {
 }
 
 function Protect-Path {
-    # Folder readable only by the current Windows user and SYSTEM (inheritance from the parent is removed).
+    # Creates the folder if needed. The owner key and data inside it are still only readable on this PC,
+    # because the files themselves are DPAPI-encrypted to this Windows account (see Protect-Bytes) - this
+    # function no longer also rewrites the folder's Windows permissions.
     param([string]$Path)
     try {
         if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
-        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-        $sys = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
-        $acl = Get-Acl -LiteralPath $Path
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($r in @($acl.Access)) { [void]$acl.RemoveAccessRule($r) }
-        foreach ($sid in @($me, $sys)) {
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-            $acl.AddAccessRule($rule)
-        }
-        Set-Acl -LiteralPath $Path -AclObject $acl
         return $true
     } catch {
-        Write-Log 'WARN' ('Could not restrict folder permissions on ' + $Path + ': ' + $_.Exception.Message)
+        Write-Log 'WARN' ('Could not create ' + $Path + ': ' + $_.Exception.Message)
         return $false
     }
 }
@@ -1090,22 +1082,6 @@ function Write-ReleaseInfo {
 }
 
 # ---- one-time owner setup / restore -----------------------------------------
-function Set-EmbeddedOwnerKey {
-    param([string]$PubB64)
-    if (-not $script:SelfPath -or -not (Test-Path -LiteralPath $script:SelfPath)) { return $false }
-    try {
-        $raw = [IO.File]::ReadAllText($script:SelfPath)
-        $pat = '(?m)^\$script:OwnerPublicKeyB64 = ''[^'']*'''
-        if (-not [regex]::IsMatch($raw, $pat)) { return $false }
-        $new = '$script:OwnerPublicKeyB64 = ''' + $PubB64 + ''''
-        $mm = ([regex]$pat).Match($raw)
-        $out = $raw.Substring(0, $mm.Index) + $new + $raw.Substring($mm.Index + $mm.Length)
-        [IO.File]::WriteAllText($script:SelfPath, $out, (New-Object System.Text.UTF8Encoding($false)))
-        try { $script:SelfHash = (Get-FileHash -LiteralPath $script:SelfPath -Algorithm SHA256).Hash.ToLower() } catch { }
-        return $true
-    } catch { return $false }
-}
-
 function Invoke-OwnerSetup {
     param([switch]$Rotate)
     if (-not $script:Cfg) { $script:Cfg = New-DefaultConfig }
@@ -1160,22 +1136,13 @@ function Invoke-OwnerSetup {
     Write-Seg ('  Recovery file: ' + $rec) 'White'
     Write-Seg '  Store it OFFLINE (USB stick / password manager). Keep the passphrase somewhere different.' 'Yellow'
     Write-Host ''
-    $line = '$script:OwnerPublicKeyB64 = ''' + $pub + ''''
-    $done = $false
-    $a = Read-Choice 'Embed the public key into this script file now? (Y/N)'
-    if ($a -match '^[Yy]') {
-        $done = Set-EmbeddedOwnerKey $pub
-        if ($done) { Write-Status ok 'Embedded. The script file changed, so its SHA-256 changed too.' }
-        else { Write-Status warn 'Could not edit this file automatically (run from a saved copy, not a temporary one).' }
-    }
-    if (-not $done) {
-        Write-Seg '  Replace the line that starts with $script:OwnerPublicKeyB64 in BedrockSS.ps1 by:' 'Cyan'
-        Write-Host $line
-    }
+    Write-Seg '  Open BedrockSS.ps1 in a text editor, find the line that starts with $script:OwnerPublicKeyB64,' 'Cyan'
+    Write-Seg '  and replace it with this line exactly:' 'Cyan'
     Write-Host ''
-    Write-Seg '  Next: publish the edited script, then use  Owner Console > Release helper  (or run the line below again)' 'Gray'
-    Write-Seg '  to get the new SHA-256 and the staff launch command. Then issue staff keys in the Owner Console.' 'Gray'
-    if ($done) { Write-Host ''; Write-ReleaseInfo }
+    Write-Host ('$script:OwnerPublicKeyB64 = ''' + $pub + '''')
+    Write-Host ''
+    Write-Seg '  Save the file, then publish it, then use  Owner Console > Release helper  to get the SHA-256' 'Gray'
+    Write-Seg '  and the launch command.' 'Gray'
     Wait-Enter 'Press Enter to close'
 }
 
